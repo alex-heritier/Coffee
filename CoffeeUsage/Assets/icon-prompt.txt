@@ -1,0 +1,5 @@
+Generated with the built-in imagegen tool, with transparent_background=true.
+
+Use case: stylized-concept
+Asset type: macOS application icon for CoffeeUsage, a tiny menu bar utility tracking AI coding subscription quotas.
+Create one polished square 1024x1024 icon: a warm ivory ceramic espresso cup with a curved handle on the right, dark coffee visible, and a small elegant segmented usage gauge integrated on the front of the cup. Gauge has five broad vertical bars, three teal and two muted gray, clearly readable as quota tracking. One soft rising steam curl. Deep espresso-brown rounded-square tile, tasteful softly sculpted 3D forms, subtle glaze highlights, warm studio lighting, restrained depth. Large simple centered silhouette readable at 32 pixels. Tile occupies about 88% of canvas with rounded macOS-style corners and a genuinely transparent outer canvas. Cup and steam occupy about 65% of tile height. Front three-quarter view. No saucer, beans, text, letters, numerals, logos, watermarks, or surrounding mockup. Deliver only one icon artwork.

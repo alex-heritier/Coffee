@@ -27,5 +27,6 @@ lipo -create build/CoffeeUsage-arm64 build/CoffeeUsage-x86_64 \
 strip -x "$app/Contents/MacOS/CoffeeUsage"
 cp Info.plist "$app/Contents/Info.plist"
 cp Assets/*.svg "$app/Contents/Resources/"
+cp Assets/CoffeeUsage.icns "$app/Contents/Resources/"
 codesign --force --sign "${CODESIGN_ID:--}" --identifier local.usagebar "$app"
 printf 'Built %s/%s\n' "$PWD" "$app"

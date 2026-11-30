@@ -5,7 +5,7 @@ import Darwin
 import ServiceManagement
 
 let kOverview = -1
-let kW: CGFloat = 340
+let kW: CGFloat = 280
 let kPad: CGFloat = 14
 
 func rgb(_ c: UInt32, _ a: CGFloat = 1) -> NSColor {
@@ -330,12 +330,19 @@ func drawBrandIcon(_ img: NSImage, _ box: CGFloat, _ center: NSPoint) {
 
 // Remaining-quota bar. Highlighted (menu-hover) rows draw white-on-accent,
 // mirroring CodexBar's progressTrack/progressTint highlight styles.
-func drawBar(_ r: NSRect, _ remaining: Double, _ color: UInt32, highlighted: Bool = false) {
+func drawBar(_ r: NSRect, _ remaining: Double, _ color: UInt32, highlighted: Bool = false, segments: Int = 1) {
   fillRound(r, r.size.height / 2, highlighted ? .white.withAlphaComponent(0.22) : .quaternaryLabelColor)
   if remaining > 0 {
     var f = r
     f.size.width = max(r.size.height, r.size.width * min(1.0, remaining / 100.0))
     fillRound(f, r.size.height / 2, highlighted ? .white : rgb(color))
+  }
+  if segments > 1 {
+    NSColor.windowBackgroundColor.setFill()
+    for i in 1..<segments {
+      let x = r.minX + r.width * CGFloat(i) / CGFloat(segments)
+      NSBezierPath(rect: NSRect(x: x - 0.5, y: r.minY, width: 1, height: r.height)).fill()
+    }
   }
 }
 
@@ -367,6 +374,9 @@ class UBView: NSView {
   weak var app: AppDelegate?
   var hover = -1
   var hoverButton = -1
+  private var expandedProvider: Int?
+  private var expansionProgress: [Int: CGFloat] = [:]
+  private var expansionTimer: Timer?
   var hits: [Hit] = []
   var tracking: NSTrackingArea?
   var providerButtons: [NSButton] = []
@@ -413,7 +423,8 @@ class UBView: NSView {
     guard h >= 0, let a = app else { return }
     let hit = hits[h]
     switch hit.k {
-    case .row: a.select(hit.v)
+    case .row:
+      toggleDetails(hit.v)
     case .refresh: a.refreshAll(interactive: true, force: true)
     case .key: a.setApiKeyFor(hit.v)
     case .login:
@@ -422,6 +433,48 @@ class UBView: NSView {
     case .quit: NSApp.terminate(nil)
     }
   }
+  func finishExpansion() {
+    expansionTimer?.invalidate()
+    expansionTimer = nil
+    expansionProgress.removeAll()
+  }
+
+  private func toggleDetails(_ provider: Int) {
+    guard let a = app else { return }
+    let previous = expandedProvider
+    expandedProvider = previous == provider ? nil : provider
+    hover = -1
+    guard a.panel.isVisible, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+      finishExpansion()
+      a.relayout()
+      return
+    }
+
+    expansionTimer?.invalidate()
+    var start = expansionProgress
+    if let previous, start[previous] == nil { start[previous] = 1 }
+    if let expandedProvider, start[expandedProvider] == nil { start[expandedProvider] = 0 }
+    expansionProgress = start
+    let began = ProcessInfo.processInfo.systemUptime
+    let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
+      guard let self, let a = self.app else {
+        timer.invalidate()
+        return
+      }
+      let t = min(1, (ProcessInfo.processInfo.systemUptime - began) / 0.18)
+      let eased = CGFloat(t * t * (3 - 2 * t))
+      for (provider, from) in start {
+        let to: CGFloat = provider == self.expandedProvider ? 1 : 0
+        self.expansionProgress[provider] = from + (to - from) * eased
+      }
+      if t == 1 { self.finishExpansion() }
+      a.relayout()
+    }
+    expansionTimer = timer
+    RunLoop.main.add(timer, forMode: .common)
+    a.relayout()
+  }
+
   override func keyDown(with event: NSEvent) {
     let c = event.charactersIgnoringModifiers?.lowercased() ?? ""
     if event.modifierFlags.contains(.command) && c == "r" {
@@ -465,9 +518,11 @@ class UBView: NSView {
     let cw = kW - 2 * kPad
     var y: CGFloat = 8
 
-    // Native icon buttons keep every provider one click away in a single row.
+    // Native icon buttons wrap into rows of at most four columns.
     let count = n + 1
-    let tw = cw / CGFloat(count)
+    let columns = min(4, count)
+    let rows = (count + columns - 1) / columns
+    let tw = cw / CGFloat(columns)
     if providerButtons.isEmpty {
       for i in 0..<count {
         let tab = i - 1
@@ -484,7 +539,9 @@ class UBView: NSView {
     }
     for i in 0..<count {
       let b = providerButtons[i]
-      b.frame = NSRect(x: kPad + CGFloat(i) * tw, y: y, width: tw, height: 40)
+      b.frame = NSRect(
+        x: kPad + CGFloat(i % columns) * tw, y: y + CGFloat(i / columns) * 40,
+        width: tw, height: 40)
       let selected = b.tag == a.selected
       let hov = i == hoverButton
       // Hovered tab: solid accent pill + white glyph, like a native menu row.
@@ -499,62 +556,31 @@ class UBView: NSView {
         }
       }
     }
-    y += 48
+    y += CGFloat(rows) * 40 + 8
     separator(y, draw)
     y += 8
 
-    if a.selected == kOverview {
-      for p in 0..<n {
-        let s = a.snaps[p]
-        let row = NSRect(x: kPad - 6, y: y - 5, width: cw + 12, height: 40)
-        hits.append(Hit(r: row, k: .row, v: p))
-        if draw {
-          // Native-menu-style hover: accent pill, everything flips to white,
-          // progress bar included (CodexBar's selectionBackground/primary styles).
-          let hi = hover == hits.count - 1
-          if hi { fillRound(row, 6, .selectedContentBackgroundColor) }
-          let fg = hi ? NSColor.selectedMenuItemTextColor : lab
-          let fg2 = hi ? NSColor.selectedMenuItemTextColor : sec
-          if let bi = rowBrandIcon(p, highlighted: hi) {
-            drawBrandIcon(bi, 15, NSPoint(x: kPad + 8, y: y + 9))
-          } else {
-            drawSymbol(
-              provSymbol(p), 13, hi ? .selectedMenuItemTextColor : rgb(provRGB(p)),
-              NSPoint(x: kPad + 8, y: y + 9))
-          }
-          (provName(p) as NSString).draw(
-            at: NSPoint(x: kPad + 22, y: y), withAttributes: attrs(fb13, fg))
-          let bt = snapBarText(s)
-          let rem = snapRemaining(s)
-          var right = rem >= 0 ? "\(bt) left" : bt
-          if !s.ok && !s.hasData { right = a.inflight[p] ? "Updating…" : "Unavailable" }
-          drawRight(right, attrs(numbers, fg), kPad + cw - 16, y)
-          drawSymbol("chevron.right", 9, fg2, NSPoint(x: kPad + cw - 3, y: y + 10))
-          if rem >= 0 {
-            drawBar(NSRect(x: kPad + 22, y: y + 22, width: cw - 22, height: 6), rem, provRGB(p),
-              highlighted: hi)
-          } else {
-            let sub = s.hasData ? (s.notes.first ?? "") : s.error
-            var subA = attrs(f11, fg2)
-            let style = NSMutableParagraphStyle()
-            style.lineBreakMode = .byTruncatingTail
-            subA[.paragraphStyle] = style
-            (sub as NSString).draw(
-              with: NSRect(x: kPad + 22, y: y + 18, width: cw - 22, height: 16),
-              options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine], attributes: subA)
-          }
-        }
-        y += 40
-      }
-    } else {
-      let p = a.selected
-      let s = a.snaps[p]
+    func row(
+      _ title: String, _ shortcut: String?, _ k: HitKind, _ v: Int, _ check: Bool,
+      inset: CGFloat = 0, interactive: Bool = true
+    ) {
+      let x = kPad + inset
+      let r = NSRect(x: x - 6, y: y, width: cw + 12 - inset, height: 24)
+      if interactive { hits.append(Hit(r: r, k: k, v: v)) }
       if draw {
-        (provName(p) as NSString).draw(at: NSPoint(x: kPad, y: y), withAttributes: attrs(titleFont, lab))
-        if a.inflight[p] { drawRight("Updating…", attrs(f12, sec), kPad + cw, y + 2) }
+        let hi = interactive && hover == hits.count - 1
+        if hi { fillRound(r, 6, .selectedContentBackgroundColor) }
+        let fg = hi ? NSColor.selectedMenuItemTextColor : lab
+        let fg2 = hi ? NSColor.selectedMenuItemTextColor : sec
+        (title as NSString).draw(at: NSPoint(x: x, y: y + 4), withAttributes: attrs(f13, fg))
+        if let shortcut { drawRight(shortcut, attrs(f13, fg2), kPad + cw, y + 4) }
+        if check { drawRight("✓", attrs(f13, fg), kPad + cw, y + 4) }
       }
-      y += 26
+      y += 24
+    }
 
+    func providerDetails(_ p: Int) {
+      let s = a.snaps[p]
       if !s.error.isEmpty {
         let ea = attrs(f12, .systemOrange)
         let h = textH(s.error, ea, cw)
@@ -580,7 +606,11 @@ class UBView: NSView {
           drawRight(value, attrs(numbers, lab), kPad + cw, y - 1)
         }
         y += 21
-        if draw { drawBar(NSRect(x: kPad, y: y, width: cw, height: 6), left, provRGB(p)) }
+        if draw {
+          let segments = w.durationSec > 0 && w.durationSec <= 6 * 3600 ? 5
+            : (w.durationSec >= 6 * 86400 && w.durationSec <= 8 * 86400 ? 7 : 1)
+          drawBar(NSRect(x: kPad, y: y, width: cw, height: 6), left, provRGB(p), segments: segments)
+        }
         y += 10
         if w.resetAt > now {
           if draw {
@@ -599,24 +629,112 @@ class UBView: NSView {
       }
     }
 
+    func compactDetails(_ p: Int, progress: CGFloat) {
+      let s = a.snaps[p]
+      let start = y - 5  // Begin at the bottom of the summary hit area.
+      let height = round(24 * progress)
+      guard height > 0 else { return }
+      let x = kPad + 22
+      let keyTitle = "Set API Key…"
+      let hasKeyAction = provNeedsKey(p)
+      let keyWidth = ceil((keyTitle as NSString).size(withAttributes: attrs(f13, lab)).width)
+      let keyX = kPad + cw - keyWidth
+      if draw {
+        let parts = s.windows.map { window in
+          let label = window.label.replacingOccurrences(of: " weekly", with: "")
+          let value = window.usedPct >= 0 ? "\(Int(floor(max(0, 100 - window.usedPct) + 1e-4)))%" : "–"
+          return "\(label) \(value)"
+        }
+        let line = parts.isEmpty
+          ? (s.notes.first ?? (s.barText.isEmpty ? s.error : s.barText))
+          : parts.joined(separator: "  ·  ")
+        let width = (hasKeyAction ? keyX - 10 : kPad + cw) - x
+        let style = NSMutableParagraphStyle()
+        style.lineBreakMode = .byTruncatingTail
+        let narrow = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular)
+        let regular = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        let font = (line as NSString).size(withAttributes: attrs(regular, sec)).width > width
+          ? narrow : regular
+        var attributes = attrs(font, sec)
+        attributes[.paragraphStyle] = style
+        NSGraphicsContext.saveGraphicsState()
+        NSBezierPath(rect: NSRect(x: 0, y: start, width: kW, height: height)).addClip()
+        (line as NSString).draw(
+          with: NSRect(x: x, y: start + 5, width: width, height: 16),
+          options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine], attributes: attributes)
+      }
+      if hasKeyAction {
+        y = start
+        row(keyTitle, nil, .key, p, false, inset: keyX - kPad,
+          interactive: progress == 1 && p == expandedProvider)
+      }
+      if draw { NSGraphicsContext.restoreGraphicsState() }
+      y = start + height + 5
+    }
+
+    if a.selected == kOverview {
+      for p in 0..<n {
+        let s = a.snaps[p]
+        let expanded = expandedProvider == p
+        let summary = NSRect(x: kPad - 6, y: y - 5, width: cw + 12, height: 40)
+        hits.append(Hit(r: summary, k: .row, v: p))
+        if draw {
+          // Native-menu-style hover: accent pill, everything flips to white,
+          // progress bar included (CodexBar's selectionBackground/primary styles).
+          let hi = hover == hits.count - 1
+          if hi { fillRound(summary, 6, .selectedContentBackgroundColor) }
+          let fg = hi ? NSColor.selectedMenuItemTextColor : lab
+          let fg2 = hi ? NSColor.selectedMenuItemTextColor : sec
+          if let bi = rowBrandIcon(p, highlighted: hi) {
+            drawBrandIcon(bi, 15, NSPoint(x: kPad + 8, y: y + 9))
+          } else {
+            drawSymbol(
+              provSymbol(p), 13, hi ? .selectedMenuItemTextColor : rgb(provRGB(p)),
+              NSPoint(x: kPad + 8, y: y + 9))
+          }
+          (provName(p) as NSString).draw(
+            at: NSPoint(x: kPad + 22, y: y), withAttributes: attrs(fb13, fg))
+          let bt = snapBarText(s)
+          let rem = snapRemaining(s)
+          var right = rem >= 0 ? "\(bt) left" : bt
+          if !s.ok && !s.hasData { right = a.inflight[p] ? "Updating…" : "Unavailable" }
+          drawRight(right, attrs(numbers, fg), kPad + cw - 16, y)
+          drawSymbol(
+            expanded ? "chevron.down" : "chevron.right", 9, fg2,
+            NSPoint(x: kPad + cw - 3, y: y + 10))
+          if rem >= 0 {
+            drawBar(NSRect(x: kPad + 22, y: y + 22, width: cw - 22, height: 6), rem, provRGB(p),
+              highlighted: hi)
+          } else {
+            let sub = s.hasData ? (s.notes.first ?? "") : s.error
+            var subA = attrs(f11, fg2)
+            let style = NSMutableParagraphStyle()
+            style.lineBreakMode = .byTruncatingTail
+            subA[.paragraphStyle] = style
+            (sub as NSString).draw(
+              with: NSRect(x: kPad + 22, y: y + 18, width: cw - 22, height: 16),
+              options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine], attributes: subA)
+          }
+        }
+        y += 40
+        let progress = expansionProgress[p] ?? (expanded ? 1 : 0)
+        if progress > 0 { compactDetails(p, progress: progress) }
+      }
+    } else {
+      let p = a.selected
+      if draw {
+        (provName(p) as NSString).draw(at: NSPoint(x: kPad, y: y), withAttributes: attrs(titleFont, lab))
+        if a.inflight[p] { drawRight("Updating…", attrs(f12, sec), kPad + cw, y + 2) }
+      }
+      y += 26
+
+      providerDetails(p)
+    }
+
     // ---- footer menu rows
     y += 8
     separator(y, draw)
     y += 8
-    func row(_ title: String, _ shortcut: String?, _ k: HitKind, _ v: Int, _ check: Bool) {
-      let r = NSRect(x: kPad - 6, y: y, width: cw + 12, height: 24)
-      hits.append(Hit(r: r, k: k, v: v))
-      if draw {
-        let hi = hover == hits.count - 1
-        if hi { fillRound(r, 6, .selectedContentBackgroundColor) }
-        let fg = hi ? NSColor.selectedMenuItemTextColor : lab
-        let fg2 = hi ? NSColor.selectedMenuItemTextColor : sec
-        (title as NSString).draw(at: NSPoint(x: kPad, y: y + 4), withAttributes: attrs(f13, fg))
-        if let shortcut { drawRight(shortcut, attrs(f13, fg2), kPad + cw, y + 4) }
-        if check { drawRight("✓", attrs(f13, fg), kPad + cw, y + 4) }
-      }
-      y += 24
-    }
     row("Refresh", "⌘R", .refresh, 0, false)
     if a.selected != kOverview && provNeedsKey(a.selected) {
       row("Set API Key…", nil, .key, a.selected, false)
@@ -827,10 +945,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     let sz = NSSize(width: kW, height: h)
     if view.frame.size != sz {
       view.setFrameSize(sz)
-      panel.contentView?.setFrameSize(sz)
-      panel.setContentSize(sz)
+      if panel.isVisible {
+        placePanel(height: h)
+      } else {
+        panel.setContentSize(sz)
+      }
+    } else if panel.isVisible {
+      placePanel()
     }
-    if panel.isVisible { placePanel() }  // keep the top edge anchored under the item
     view.needsDisplay = true
   }
 
@@ -839,8 +961,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
   // and each re-sample of it can land on a different x, so horizontal placement
   // is computed once per opening and then frozen: while the panel is visible
   // its own frame is the anchor. (Height still re-anchors the top edge below.)
-  func placePanel() {
+  func placePanel(height: CGFloat? = nil) {
     let panel = panel!
+    let height = height ?? panel.frame.height
     let screen = item.button?.window?.screen ?? NSScreen.main
     let visible = screen?.visibleFrame ?? NSScreen.main!.visibleFrame
     let btn = item.button?.window?.frame ?? .zero  // screen coordinates
@@ -850,12 +973,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
       x = max(visible.minX + 4, min(x, visible.maxX - kW - 4))
     }
     // Flush with the menu bar (no gap), like a native menu.
-    var y = btn.minY - panel.frame.size.height
+    var y = btn.minY - height
     y = max(y, visible.minY)
-    panel.setFrame(NSRect(x: x, y: y, width: kW, height: panel.frame.size.height), display: false)
+    panel.setFrame(NSRect(x: x, y: y, width: kW, height: height), display: false)
   }
 
   func hidePanel() {
+    view.finishExpansion()
     panel.orderOut(nil)
     if let m = outsideMonitor {
       NSEvent.removeMonitor(m)
@@ -889,6 +1013,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
   }
 
   func select(_ tab: Int) {
+    view.finishExpansion()
     selected = tab
     view.hover = -1
     view.hoverButton = -1
