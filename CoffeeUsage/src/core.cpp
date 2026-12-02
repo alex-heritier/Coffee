@@ -28,6 +28,7 @@ static const ProviderInfo kInfo[kProviderCount] = {
     {"grok", "Grok", "slash.circle", 0x2E9E7E, false, nullptr},
     {"muse", "Muse Code", "infinity", 0x0866FF, false, nullptr},
     {"openrouter", "OpenRouter", "arrow.triangle.branch", 0x6467F2, true, "openrouter.ai/settings/keys"},
+    {"antigravity", "Antigravity", "sparkles", 0x4285F4, false, nullptr},
 };
 const ProviderInfo& info(PID p) { return kInfo[(int)p]; }
 
@@ -496,6 +497,7 @@ Plan buildPlan(PID pid, bool interactive) {
     case PID::OpenRouter: p = planKey(pid, interactive); break;
     case PID::Grok: p = planGrok(); break;
     case PID::Muse: p = planMuse(interactive); break;
+    case PID::Antigravity: break;  // usage comes from the local agy CLI
     default: p.error = "Unknown provider";
   }
   p.pid = pid;
@@ -723,10 +725,60 @@ static void parseMuse(Snapshot& s, const json::V& r) {
   addWindow(s, "Weekly", wk, "used_percent", "resets_at", 7 * 86400, true);
 }
 
+static void parseAntigravity(Snapshot& s, const Response& reply) {
+  if (reply.status != 200) {
+    s.error = reply.netError;
+    return;
+  }
+  json::Doc doc(reply.body);
+  auto root = doc.root();
+  if (root["status"].str() != "SUCCESS" || root["command"]["name"].str() != "usage") {
+    s.error = "Unexpected response from agy. Run `agy` to check your login.";
+    return;
+  }
+
+  for (auto group : root["command"]["data"]["groups"]) {
+    std::string name = group["name"].str();
+    if (name.empty()) continue;
+    if (name == "Gemini Models") name = "Gemini";
+    if (name == "Claude and GPT models") name = "Claude / GPT";
+    const auto groupStart = s.windows.size();
+    for (auto bucket : group["buckets"]) {
+      auto fraction = bucket["remaining_fraction"];
+      if (!fraction.isNum()) continue;
+      double remaining = fraction.num();
+      if (!(remaining >= 0 && remaining <= 1)) continue;
+      auto window = bucket["window"].str();
+      std::string label = bucket["name"].str();
+      int64_t duration = 0;
+      if (window == "weekly") {
+        label = "Weekly";
+        duration = 7 * 86400;
+      } else if (window == "5h") {
+        label = "5h";
+        duration = 5 * 3600;
+      }
+      if (label.empty()) continue;
+      s.windows.push_back({name + " · " + label, (1 - remaining) * 100,
+                           timeValue(bucket["reset_time"]), duration});
+    }
+    std::stable_partition(s.windows.begin() + groupStart, s.windows.end(), [](const Window& w) {
+      return w.durationSec == 5 * 3600;
+    });
+  }
+  s.ok = s.hasData = !s.windows.empty();
+  if (!s.ok) s.error = "No quota data returned by agy.";
+}
+
 Snapshot parse(const Plan& plan, const std::vector<Response>& rs, int64_t now) {
   Snapshot s = plan.seed;
   s.updatedAt = now;
   if (!plan.error.empty()) { s.error = plan.error; return s; }
+  if (plan.pid == PID::Antigravity) {
+    if (rs.empty()) { s.error = "No response from agy."; return s; }
+    parseAntigravity(s, rs.front());
+    return s;
+  }
   // Optional secondary requests (OpenRouter credits, Grok settings) may fail without failing the fetch.
   const Response& r0 = rs.at(0);
   if (r0.status != 200) { s.error = httpError(r0, plan.pid); return s; }
@@ -808,6 +860,7 @@ static const Window* findWin(const Snapshot& s, bool session) {
 }
 
 void learnSample(PID p, const Snapshot& s) {
+  if (p == PID::Antigravity) return;  // each model group has independent quotas
   const Window* se = findWin(s, true);
   const Window* wk = findWin(s, false);
   if (!se || !wk) return;
@@ -863,7 +916,7 @@ std::string paceLine(PID p, const Snapshot& s, const Window& w, int64_t now) {
     else parts.push_back("Runs out in " + fmtDuration((int64_t)eta));
   }
   const Window* wk = findWin(s, false);
-  if (wk == &w && findWin(s, true)) {
+  if (p != PID::Antigravity && wk == &w && findWin(s, true)) {
     double per = weeklyPerSession(p);
     if (per > 0) {
       snprintf(b, sizeof b, "Est. %.1f session quotas left", std::max(0.0, 100.0 - w.usedPct) / per);

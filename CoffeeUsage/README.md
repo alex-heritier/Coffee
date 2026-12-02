@@ -1,7 +1,7 @@
 # CoffeeUsage
 
 A lightweight macOS menu bar app that shows how much of your coding agents' plan limits you have left. A resource-efficient reimplementation of the CodexBar idea, using a C++ core and AppKit shell.
-Providers: Codex, Claude, DeepSeek, Grok, Muse Code, OpenRouter.
+Providers: Codex, Claude, DeepSeek, Antigravity, Grok, Muse Code, OpenRouter.
 
 - **C++ core** (`src/core.cpp`, `src/json.hpp`): credential discovery, request building, JSON parsing, pace math.
 - **Thin Swift shell** (`src/app.swift`, via the plain-C `src/bridge.h` / `src/bridge.cpp`): status item, arrowless panel drawn directly with CoreGraphics (no SwiftUI), URLSession.
@@ -23,12 +23,15 @@ For a standalone build without npm, run `sh build.sh` inside `CoffeeUsage/`. The
 
 | Provider   | Source |
 |------------|--------|
+| Antigravity | Signed-in Antigravity CLI (`agy -p /usage --output-format json`) |
 | Claude     | Claude Code login (`~/.claude/.credentials.json` or Keychain `Claude Code-credentials`) |
 | Codex      | `~/.codex/auth.json` (`$CODEX_HOME`) |
 | Grok       | `~/.grok/auth.json` |
 | Muse Code  | `~/.config/muse/auth.json` + Keychain `ai.meta.dev.credentials` |
 | DeepSeek   | API key → menu → *Set API Key…* (stored in Keychain) |
 | OpenRouter | API key → menu → *Set API Key…* (stored in Keychain) |
+
+CoffeeUsage looks for `agy` on its PATH and in `~/.local/bin`, `/opt/homebrew/bin`, and `/usr/local/bin`. Each Antigravity model group has its own quota windows.
 
 `CoffeeUsage/build/CoffeeUsage.app/Contents/MacOS/CoffeeUsage --import-env-keys` copies `DEEPSEEK_API_KEY` / `OPENROUTER_API_KEY` from your shell into the Keychain.
 
@@ -70,4 +73,4 @@ From the repository root, render every tab in light and dark mode with sample da
 COFFEEUSAGE_SNAPSHOT=/tmp/coffeeusage CoffeeUsage/build/CoffeeUsage.app/Contents/MacOS/CoffeeUsage
 ```
 
-This writes `/tmp/coffeeusage-0-light.png` through `/tmp/coffeeusage-6-dark.png` and exits. The previews cover quotas, balances, loading, and missing credentials.
+This writes `/tmp/coffeeusage-0-light.png` through `/tmp/coffeeusage-7-dark.png` and exits. The previews cover quotas, balances, loading, and missing credentials.

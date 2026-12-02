@@ -5,6 +5,8 @@ import Darwin
 import ServiceManagement
 
 let kOverview = -1
+// Display Antigravity before Grok while preserving persisted provider indices.
+let providerOrder = [0, 1, 2, 6, 3, 4, 5]
 let kW: CGFloat = 280
 let kPad: CGFloat = 14
 
@@ -84,11 +86,13 @@ struct Req {
 final class PlanBox {
   let ptr: UnsafeMutablePointer<UBPlan>
   let requests: [Req]
+  let usesAgy: Bool
   let error: String
   let authProblem: Bool
   init?(pid: Int, interactive: Bool) {
     guard let p = ub_plan_build(Int32(pid), interactive ? 1 : 0) else { return nil }
     ptr = p
+    usesAgy = borrowStr(ub_info_id(Int32(pid))) == "antigravity"
     var rq: [Req] = []
     for i in 0..<Int(ub_plan_req_count(p)) {
       let ii = Int32(i)
@@ -115,15 +119,11 @@ struct UReply {
   var err = ""
 }
 
-// One shared URLSession with a serial delegate queue; performs a plan's
-// requests concurrently and reports back on a utility queue.
-final class Transport: NSObject, URLSessionDataDelegate {
-  struct Task {
-    var data = Data()
-    var done: (Data, URLResponse?, Error?) -> Void
-  }
-  let lock = NSLock()
-  var tasks: [Int: Task] = [:]
+// One shared URLSession; performs a plan's requests concurrently and reports
+// back on a utility queue. Completion handlers replace the old delegate +
+// task-table machinery: URLSession delivers one callback per request, and a
+// lock keeps the concurrent writes to the result slots ordered.
+final class Transport {
   lazy var session: URLSession = {
     let c = URLSessionConfiguration.ephemeral
     c.urlCache = nil
@@ -135,15 +135,18 @@ final class Transport: NSObject, URLSessionDataDelegate {
     c.waitsForConnectivity = true
     c.httpMaximumConnectionsPerHost = 2
     c.httpAdditionalHeaders = ["User-Agent": "CoffeeUsage/1.0"]
-    let q = OperationQueue()
-    q.maxConcurrentOperationCount = 1
-    q.qualityOfService = .utility
-    return URLSession(configuration: c, delegate: self, delegateQueue: q)
+    return URLSession(configuration: c)
   }()
 
-  func perform(_ reqs: [Req], completion: @escaping ([UReply]) -> Void) {
+  func perform(_ plan: PlanBox, completion: @escaping ([UReply]) -> Void) {
+    if plan.usesAgy {
+      DispatchQueue.global(qos: .utility).async { completion([self.fetchAntigravity()]) }
+      return
+    }
+    let reqs = plan.requests
     if reqs.isEmpty { completion([]); return }
     var out = Array(repeating: UReply(), count: reqs.count)
+    let lock = NSLock()
     let group = DispatchGroup()
     for (i, r) in reqs.enumerated() {
       guard let url = URL(string: r.url) else { continue }  // stays a transport failure
@@ -152,32 +155,53 @@ final class Transport: NSObject, URLSessionDataDelegate {
       for h in r.headers { urlReq.setValue(h.1, forHTTPHeaderField: h.0) }
       if !r.body.isEmpty { urlReq.httpBody = Data(r.body.utf8) }
       group.enter()
-      let task = session.dataTask(with: urlReq)
-      lock.lock()
-      tasks[task.taskIdentifier] = Task(done: { data, resp, err in
-        out[i] = UReply(
-          status: (resp as? HTTPURLResponse)?.statusCode ?? 0, body: data,
+      session.dataTask(with: urlReq) { data, resp, err in
+        let reply = UReply(
+          status: (resp as? HTTPURLResponse)?.statusCode ?? 0, body: data ?? Data(),
           err: (err as NSError?)?.localizedDescription ?? "")
+        lock.lock()
+        out[i] = reply
+        lock.unlock()
         group.leave()
-      })
-      lock.unlock()
-      task.resume()
+      }.resume()
     }
     group.notify(queue: DispatchQueue.global(qos: .utility)) { completion(out) }
   }
 
-  func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-    lock.lock()
-    tasks[dataTask.taskIdentifier]?.data.append(data)
-    lock.unlock()
-  }
+  private func fetchAntigravity() -> UReply {
+    let home = FileManager.default.homeDirectoryForCurrentUser.path
+    let path = ProcessInfo.processInfo.environment["PATH"] ?? ""
+    let dirs = path.split(separator: ":").map(String.init) + [
+      home + "/.local/bin", "/opt/homebrew/bin", "/usr/local/bin",
+    ]
+    guard let executable = dirs.filter({ $0.hasPrefix("/") }).map({ $0 + "/agy" })
+      .first(where: { FileManager.default.isExecutableFile(atPath: $0) })
+    else {
+      return UReply(err: "Antigravity CLI not found. Install and sign in to `agy`.")
+    }
 
-  func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-    lock.lock()
-    let t = tasks.removeValue(forKey: task.taskIdentifier)
-    lock.unlock()
-    guard let t else { return }
-    t.done(t.data, task.response, error)
+    let process = Process()
+    let output = Pipe()
+    process.executableURL = URL(fileURLWithPath: executable)
+    process.arguments = ["-p", "/usage", "--output-format", "json"]
+    process.standardInput = FileHandle.nullDevice
+    process.standardOutput = output
+    process.standardError = FileHandle.nullDevice
+    do {
+      try process.run()
+    } catch {
+      return UReply(err: "Could not start agy: " + error.localizedDescription)
+    }
+
+    let timeout = DispatchWorkItem { if process.isRunning { process.terminate() } }
+    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 20, execute: timeout)
+    let data = output.fileHandleForReading.readDataToEndOfFile()
+    process.waitUntilExit()
+    timeout.cancel()
+    guard process.terminationReason == .exit, process.terminationStatus == 0 else {
+      return UReply(err: "agy could not fetch usage. Run `agy` to check your login.")
+    }
+    return UReply(status: 200, body: data)
   }
 }
 
@@ -262,7 +286,7 @@ func drawSymbol(_ name: String, _ pt: CGFloat, _ color: NSColor, _ center: NSPoi
 // Real provider marks from Assets/*.svg (see Assets/README.md). Tab buttons
 // use template copies tinted via contentTintColor; CoreGraphics rows use
 // color-baked copies since direct drawing takes no tint.
-let brandAssetNames = ["codex", "claude", "deepseek", "grok", "muse", "openrouter"]
+let brandAssetNames = ["codex", "claude", "deepseek", "grok", "muse", "openrouter", "antigravity"]
 var brandRawCache: [Int: NSImage] = [:]
 var brandTemplateCache: [Int: NSImage] = [:]
 var brandRowCache: [Int: (normal: NSImage, white: NSImage)] = [:]
@@ -514,18 +538,17 @@ class UBView: NSView {
     let titleFont = NSFont.systemFont(ofSize: 15, weight: .semibold)
     let lab = NSColor.labelColor
     let sec = NSColor.secondaryLabelColor
-    let n = Int(ub_provider_count())
     let cw = kW - 2 * kPad
     var y: CGFloat = 8
 
     // Native icon buttons wrap into rows of at most four columns.
-    let count = n + 1
+    let tabs = [kOverview] + providerOrder
+    let count = tabs.count
     let columns = min(4, count)
     let rows = (count + columns - 1) / columns
     let tw = cw / CGFloat(columns)
     if providerButtons.isEmpty {
-      for i in 0..<count {
-        let tab = i - 1
+      for tab in tabs {
         let name = tab == kOverview ? "Overview" : provName(tab)
         let img = tab == kOverview ? symbolImage("square.grid.2x2", 17) : tabIcon(tab)
         let b = NSButton(image: img, target: self, action: #selector(selectProvider(_:)))
@@ -673,7 +696,7 @@ class UBView: NSView {
     }
 
     if a.selected == kOverview {
-      for p in 0..<n {
+      for p in providerOrder {
         let s = a.snaps[p]
         let expanded = expandedProvider == p
         let summary = NSRect(x: kPad - 6, y: y - 5, width: cw + 12, height: 40)
@@ -892,7 +915,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
       inflight[p] = false
       return
     }
-    transport.perform(box.requests) { [weak self] replies in
+    transport.perform(box) { [weak self] replies in
       // parse() folds plan.error into the snapshot, so the plan seed/error
       // travels with the result; no separate fallback needed here.
       let now2 = ub_now_sec()
@@ -1065,12 +1088,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
 func dumpAll(interactive: Bool) -> Int32 {
   let transport = Transport()
-  let n = Int(ub_provider_count())
-  for i in 0..<n {
+  for i in providerOrder {
     guard let box = PlanBox(pid: i, interactive: interactive) else { continue }
     let sem = DispatchSemaphore(value: 0)
     var replies: [UReply] = []
-    transport.perform(box.requests) { r in
+    transport.perform(box) { r in
       replies = r
       sem.signal()
     }
@@ -1142,7 +1164,7 @@ struct CoffeeUsageMain {
         a.snaps[5].windows = []
         a.snaps[5].barText = "$12.30"
         a.snaps[5].notes = ["Credit balance available for API requests."]
-        for tab in [kOverview, 0, 1, 2, 3, 4, 5] {
+        for tab in kOverview..<a.snaps.count {
           for appName: NSAppearance.Name in [.aqua, .darkAqua] {
             a.selected = tab
             let v = a.view!
