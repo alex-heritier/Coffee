@@ -9,7 +9,7 @@
 extern "C" {
 #endif
 
-// Providers (indices match ub::PID order: Codex, Claude, DeepSeek, Grok, Muse, OpenRouter).
+// Providers (indices match ub::PID order).
 int ub_provider_count(void);
 const char* ub_info_id(int p);
 const char* ub_info_name(int p);
@@ -67,16 +67,9 @@ const char* ub_snapshot_note(const UBSnapshot* s, int i);
 
 // Credentials, learning, formatting. ub_*_copy return malloc'd strings.
 int64_t ub_now_sec(void);
-const char* ub_api_key(int pid);
 int ub_set_api_key(int pid, const char* key);
-void ub_invalidate_credential_cache(int pid);
 void ub_learn_sample(int pid, const UBSnapshot* s);
-double ub_weekly_per_session(int pid);
-char* ub_bar_text_copy(const UBSnapshot* s);
-double ub_remaining_copy(const UBSnapshot* s);
 char* ub_fmt_duration_copy(int64_t secs);
-char* ub_fmt_updated_copy(int64_t age);
-char* ub_fmt_money_copy(double v);
 char* ub_pace_line_copy(int pid, const UBSnapshot* s, int windex, int64_t now);
 
 #ifdef __cplusplus

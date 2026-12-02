@@ -151,32 +151,6 @@ std::string fmtDuration(int64_t s) {
   return b;
 }
 
-std::string fmtUpdated(int64_t age) {
-  if (age < 60) return "Updated just now";
-  return "Updated " + fmtDuration(age) + " ago";
-}
-
-double remainingPct(const Snapshot& s) {
-  double r = -1;
-  for (auto& w : s.windows)
-    if (w.inBar && w.usedPct >= 0) {
-      double left = std::max(0.0, 100.0 - w.usedPct);
-      if (r < 0 || left < r) r = left;
-    }
-  return r;
-}
-
-std::string barText(const Snapshot& s) {
-  double r = remainingPct(s);
-  if (r >= 0) {
-    char b[16];
-    snprintf(b, sizeof b, "%d%%", (int)std::floor(r + 0.0001));
-    return b;
-  }
-  if (!s.barText.empty()) return s.barText;
-  return s.hasData ? "—" : "…";
-}
-
 // ---------------------------------------------------------------- keychain
 
 #pragma clang diagnostic push
@@ -232,8 +206,6 @@ static std::string apiKeyImpl(PID p, bool interactive, bool* needsUI) {
   }
   return gKeyCache[i];
 }
-std::string apiKey(PID p) { return apiKeyImpl(p, false, nullptr); }
-
 bool setApiKey(PID p, const std::string& key) {
   CFStringRef svc = CFStringCreateWithCString(nullptr, kOwnService, kCFStringEncodingUTF8);
   CFStringRef acc = CFStringCreateWithCString(nullptr, info(p).id, kCFStringEncodingUTF8);
@@ -270,16 +242,6 @@ static ClaudeCred gClaude;
 static int64_t gClaudeKeychainDeniedUntil = 0;
 static std::string gMuseToken;
 static int64_t gMuseKeychainDeniedUntil = 0;
-
-void invalidateCredentialCache(PID p) {
-  std::lock_guard<std::mutex> l(gCredMu);
-  if (p == PID::Claude) gClaude = {};
-  if (p == PID::Muse) gMuseToken.clear();
-  if (p == PID::DeepSeek || p == PID::OpenRouter) {
-    std::lock_guard<std::mutex> k(gKeyMu);
-    gKeyLoaded[(int)p] = false;
-  }
-}
 
 static bool parseClaudeCred(const std::string& raw, ClaudeCred& c) {
   json::Doc d(raw);
@@ -875,16 +837,13 @@ double weeklyPerSession(PID p) {
   return l.sumW / l.sumS * 100.0;  // weekly % burned by one full session
 }
 
-std::string paceLine(PID p, const Snapshot& s, const Window& w, int64_t now, double* expectedOut, bool* reserveOut) {
-  if (expectedOut) *expectedOut = -1;
+std::string paceLine(PID p, const Snapshot& s, const Window& w, int64_t now) {
   if (w.usedPct < 0 || !w.resetAt || w.durationSec < 86400) return {};
   int64_t left = w.resetAt - now;
   if (left <= 0) return {};
   int64_t elapsed = std::clamp<int64_t>(w.durationSec - left, 0, w.durationSec);
   double expected = (double)elapsed / (double)w.durationSec * 100.0;
-  if (expectedOut) *expectedOut = expected;
   double delta = w.usedPct - expected;
-  if (reserveOut) *reserveOut = delta <= 0;
   std::vector<std::string> parts;
   char b[96];
   int dv = (int)std::lround(std::fabs(delta));

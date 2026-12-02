@@ -68,9 +68,7 @@ Plan buildPlan(PID p, bool interactive);
 Snapshot parse(const Plan& plan, const std::vector<Response>& rs, int64_t now);
 
 // API key storage (our own Keychain items; never prompts).
-std::string apiKey(PID p);
 bool setApiKey(PID p, const std::string& key);  // empty key deletes
-void invalidateCredentialCache(PID p);
 
 // Learned "weekly % consumed per full session" estimator, persisted on disk.
 void learnSample(PID p, const Snapshot& s);
@@ -78,12 +76,8 @@ double weeklyPerSession(PID p);  // <0 unknown
 
 // Formatting / derived text.
 std::string fmtDuration(int64_t secs);           // "13h 28m", "2d 4h", "5m"
-std::string fmtUpdated(int64_t age);             // "Updated just now"
 std::string fmtMoney(double v);                  // "$12.30"
-std::string barText(const Snapshot& s);          // "21%" / "$12.30" / "—"
-double remainingPct(const Snapshot& s);          // most constrained remaining, <0 none
-std::string paceLine(PID p, const Snapshot& s, const Window& w, int64_t now, double* expectedUsedOut,
-                     bool* reserveOut);
+std::string paceLine(PID p, const Snapshot& s, const Window& w, int64_t now);
 
 int64_t parseISO8601(const std::string& s);      // 0 on failure
 int64_t nowSec();

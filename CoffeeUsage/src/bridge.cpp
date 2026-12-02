@@ -88,24 +88,13 @@ int ub_snapshot_note_count(const UBSnapshot* s) { return (int)snapOf(s).notes.si
 const char* ub_snapshot_note(const UBSnapshot* s, int i) { return snapOf(s).notes[(size_t)i].c_str(); }
 
 int64_t ub_now_sec(void) { return ub::nowSec(); }
-const char* ub_api_key(int pid) {
-  static thread_local std::string buf;
-  buf = ub::apiKey((ub::PID)pid);
-  return buf.c_str();
-}
 int ub_set_api_key(int pid, const char* key) { return ub::setApiKey((ub::PID)pid, key ? key : "") ? 1 : 0; }
-void ub_invalidate_credential_cache(int pid) { ub::invalidateCredentialCache((ub::PID)pid); }
 void ub_learn_sample(int pid, const UBSnapshot* s) { ub::learnSample((ub::PID)pid, snapOf(s)); }
-double ub_weekly_per_session(int pid) { return ub::weeklyPerSession((ub::PID)pid); }
-char* ub_bar_text_copy(const UBSnapshot* s) { return copyOf(ub::barText(snapOf(s))); }
-double ub_remaining_copy(const UBSnapshot* s) { return ub::remainingPct(snapOf(s)); }
 char* ub_fmt_duration_copy(int64_t secs) { return copyOf(ub::fmtDuration(secs)); }
-char* ub_fmt_updated_copy(int64_t age) { return copyOf(ub::fmtUpdated(age)); }
-char* ub_fmt_money_copy(double v) { return copyOf(ub::fmtMoney(v)); }
 char* ub_pace_line_copy(int pid, const UBSnapshot* s, int windex, int64_t now) {
   const auto& ws = snapOf(s).windows;
   if (windex < 0 || (size_t)windex >= ws.size()) return copyOf(std::string());
-  return copyOf(ub::paceLine((ub::PID)pid, snapOf(s), ws[(size_t)windex], now, nullptr, nullptr));
+  return copyOf(ub::paceLine((ub::PID)pid, snapOf(s), ws[(size_t)windex], now));
 }
 
 }  // extern "C"

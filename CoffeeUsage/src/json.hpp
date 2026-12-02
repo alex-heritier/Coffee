@@ -33,15 +33,10 @@ class V {
   bool isNum() const { return ok() && type() == T::Num; }
   bool isStr() const { return ok() && type() == T::Str; }
   bool isObj() const { return ok() && type() == T::Obj; }
-  bool isArr() const { return ok() && type() == T::Arr; }
-  bool isNull() const { return !ok() || type() == T::Null; }
   V operator[](std::string_view k) const;   // object member (missing -> invalid V)
-  V at(size_t idx) const;                   // array element
-  size_t size() const;
   double num(double def = 0) const;          // numbers, or numeric strings
   bool boolean(bool def = false) const;
   std::string str(std::string def = {}) const;  // unescaped
-  std::string_view rawStr() const;
   // Iteration over children.
   struct It {
     const Doc* d; uint32_t i;
@@ -51,7 +46,6 @@ class V {
   };
   It begin() const;
   It end() const { return {d_, 0}; }
-  std::string key() const;
 
  private:
   const Doc* d_ = nullptr;
@@ -191,18 +185,6 @@ inline V V::operator[](std::string_view k) const {
     if (d_->n(c).key == k) return V(d_, c);
   return {};
 }
-inline V V::at(size_t idx) const {
-  if (!isArr()) return {};
-  uint32_t c = d_->n(i_).first;
-  while (c && idx--) c = d_->n(c).next;
-  return c ? V(d_, c) : V();
-}
-inline size_t V::size() const {
-  if (!ok()) return 0;
-  size_t s = 0;
-  for (uint32_t c = d_->n(i_).first; c; c = d_->n(c).next) ++s;
-  return s;
-}
 inline double V::num(double def) const {
   if (!ok()) return def;
   const Node& n = d_->n(i_);
@@ -224,9 +206,7 @@ inline std::string V::str(std::string def) const {
   std::string_view r = d_->n(i_).str;
   return r.find('\\') == std::string_view::npos ? std::string(r) : unescape(r);
 }
-inline std::string_view V::rawStr() const { return isStr() ? d_->n(i_).str : std::string_view(); }
 inline V::It V::begin() const { return {d_, ok() ? d_->n(i_).first : 0u}; }
 inline V::It& V::It::operator++() { i = d->n(i).next; return *this; }
-inline std::string V::key() const { return ok() ? unescape(d_->n(i_).key) : std::string(); }
 
 }  // namespace json

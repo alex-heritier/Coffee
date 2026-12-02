@@ -347,7 +347,7 @@ func drawBar(_ r: NSRect, _ remaining: Double, _ color: UInt32, highlighted: Boo
 }
 
 // Most constrained remaining quota (<0 when no quota windows), and the
-// menu-bar text: "21%" / "$12.30" / "—" / "…". Mirrors core barText/remainingPct.
+// menu-bar text: "21%" / "$12.30" / "—" / "…".
 func snapRemaining(_ s: Snap) -> Double {
   var r = -1.0
   for w in s.windows where w.inBar && w.usedPct >= 0 {
