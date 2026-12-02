@@ -574,6 +574,9 @@ static void parseCodex(Snapshot& s, const json::V& r) {
     if (!x.resetAt && w["reset_after_seconds"].isNum()) x.resetAt = now + (int64_t)w["reset_after_seconds"].num();
     s.windows.push_back(std::move(x));
   }
+  std::stable_partition(s.windows.begin(), s.windows.end(), [](const Window& w) {
+    return w.durationSec > 0 && w.durationSec <= 6 * 3600;
+  });
   json::V cr = r["credits"];
   if (cr.isObj() && cr["has_credits"].boolean()) {
     if (cr["unlimited"].boolean()) s.notes.push_back("Credits: unlimited");
