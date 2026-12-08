@@ -89,10 +89,9 @@ final class PlanBox {
   let usesAgy: Bool
   let error: String
   let authProblem: Bool
-  init?(pid: Int, interactive: Bool) {
-    guard let p = ub_plan_build(Int32(pid), interactive ? 1 : 0) else { return nil }
+  init(ptr p: UnsafeMutablePointer<UBPlan>, usesAgy: Bool) {
     ptr = p
-    usesAgy = borrowStr(ub_info_id(Int32(pid))) == "antigravity"
+    self.usesAgy = usesAgy
     var rq: [Req] = []
     for i in 0..<Int(ub_plan_req_count(p)) {
       let ii = Int32(i)
@@ -109,6 +108,18 @@ final class PlanBox {
     requests = rq
     error = borrowStr(ub_plan_error(p))
     authProblem = ub_plan_auth_problem(p) != 0
+  }
+  convenience init?(pid: Int, interactive: Bool) {
+    guard let p = ub_plan_build(Int32(pid), interactive ? 1 : 0) else { return nil }
+    self.init(ptr: p, usesAgy: borrowStr(ub_info_id(Int32(pid))) == "antigravity")
+  }
+  func followUp(_ replies: [UReply]) -> PlanBox? {
+    let next = withResponses(replies) { rs in
+      rs.withUnsafeBufferPointer { ub_plan_followup(ptr, $0.baseAddress, Int32($0.count)) }
+    }
+    guard let p = next else { return nil }
+    let box = PlanBox(ptr: p, usesAgy: false)
+    return box.requests.isEmpty ? nil : box
   }
   deinit { ub_plan_free(ptr) }
 }
@@ -143,7 +154,19 @@ final class Transport {
       DispatchQueue.global(qos: .utility).async { completion([self.fetchAntigravity()]) }
       return
     }
-    let reqs = plan.requests
+    performBatch(plan.requests) { [weak self] first in
+      guard let self, let follow = plan.followUp(first) else {
+        completion(first)
+        return
+      }
+      let reqs = follow.requests
+      self.performBatch(reqs) { second in
+        withExtendedLifetime(follow) { completion(first + second) }
+      }
+    }
+  }
+
+  private func performBatch(_ reqs: [Req], completion: @escaping ([UReply]) -> Void) {
     if reqs.isEmpty { completion([]); return }
     var out = Array(repeating: UReply(), count: reqs.count)
     let lock = NSLock()
@@ -220,7 +243,7 @@ func withPinned<T>(_ datas: [Data], _ f: ([UnsafeRawBufferPointer]) -> T) -> T {
   return rec(0)
 }
 
-func parsePlan(_ box: PlanBox, _ replies: [UReply], now: Int64) -> UnsafeMutablePointer<UBSnapshot>? {
+func withResponses<T>(_ replies: [UReply], _ f: ([UBResponse]) -> T) -> T {
   var datas: [Data] = []
   datas.reserveCapacity(replies.count * 2)
   for r in replies {
@@ -238,7 +261,13 @@ func parsePlan(_ box: PlanBox, _ replies: [UReply], now: Int64) -> UnsafeMutable
           err: bufs[2 * i + 1].baseAddress.map { $0.assumingMemoryBound(to: CChar.self) },
           err_len: bufs[2 * i + 1].count))
     }
-    return rs.withUnsafeBufferPointer { ub_parse_plan(box.ptr, $0.baseAddress, Int32($0.count), now) }
+    return f(rs)
+  }
+}
+
+func parsePlan(_ box: PlanBox, _ replies: [UReply], now: Int64) -> UnsafeMutablePointer<UBSnapshot>? {
+  withResponses(replies) { rs in
+    rs.withUnsafeBufferPointer { ub_parse_plan(box.ptr, $0.baseAddress, Int32($0.count), now) }
   }
 }
 

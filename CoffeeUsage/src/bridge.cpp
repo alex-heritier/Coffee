@@ -12,6 +12,19 @@ namespace {
 const ub::Snapshot& snapOf(const UBSnapshot* s) { return *reinterpret_cast<const ub::Snapshot*>(s); }
 const ub::Plan& planOf(const UBPlan* p) { return *reinterpret_cast<const ub::Plan*>(p); }
 
+std::vector<ub::Response> responsesOf(const UBResponse* rs, int n) {
+  std::vector<ub::Response> v;
+  v.reserve((size_t)(n < 0 ? 0 : n));
+  for (int i = 0; i < n; ++i) {
+    ub::Response r;
+    r.status = rs[i].status;
+    if (rs[i].body && rs[i].body_len) r.body.assign(rs[i].body, rs[i].body_len);
+    if (rs[i].err && rs[i].err_len) r.netError.assign(rs[i].err, rs[i].err_len);
+    v.push_back(std::move(r));
+  }
+  return v;
+}
+
 char* copyOf(const std::string& s) {
   char* out = (char*)malloc(s.size() + 1);
   if (out) memcpy(out, s.c_str(), s.size() + 1);
@@ -33,6 +46,10 @@ const char* ub_info_key_help(int p) { return ub::info((ub::PID)p).keyHelp ? ub::
 UBPlan* ub_plan_build(int pid, int interactive) {
   return reinterpret_cast<UBPlan*>(new ub::Plan(ub::buildPlan((ub::PID)pid, interactive != 0)));
 }
+UBPlan* ub_plan_followup(const UBPlan* plan, const UBResponse* rs, int n) {
+  if (!planOf(plan).nextRequests) return nullptr;
+  return reinterpret_cast<UBPlan*>(new ub::Plan(ub::followUp(planOf(plan), responsesOf(rs, n))));
+}
 void ub_plan_free(UBPlan* plan) { delete reinterpret_cast<ub::Plan*>(plan); }
 int ub_plan_req_count(const UBPlan* plan) { return (int)planOf(plan).reqs.size(); }
 const char* ub_plan_req_method(const UBPlan* plan, int i) { return planOf(plan).reqs[(size_t)i].method.c_str(); }
@@ -53,16 +70,7 @@ const char* ub_plan_seed_email(const UBPlan* plan) { return planOf(plan).seed.em
 const char* ub_plan_seed_plan(const UBPlan* plan) { return planOf(plan).seed.plan.c_str(); }
 
 UBSnapshot* ub_parse_plan(const UBPlan* plan, const UBResponse* rs, int n, int64_t now) {
-  std::vector<ub::Response> v;
-  v.reserve((size_t)(n < 0 ? 0 : n));
-  for (int i = 0; i < n; ++i) {
-    ub::Response r;
-    r.status = rs[i].status;
-    if (rs[i].body && rs[i].body_len) r.body.assign(rs[i].body, rs[i].body_len);
-    if (rs[i].err && rs[i].err_len) r.netError.assign(rs[i].err, rs[i].err_len);
-    v.push_back(std::move(r));
-  }
-  return reinterpret_cast<UBSnapshot*>(new ub::Snapshot(ub::parse(planOf(plan), v, now)));
+  return reinterpret_cast<UBSnapshot*>(new ub::Snapshot(ub::parse(planOf(plan), responsesOf(rs, n), now)));
 }
 void ub_snapshot_free(UBSnapshot* s) { delete reinterpret_cast<ub::Snapshot*>(s); }
 int ub_snapshot_ok(const UBSnapshot* s) { return snapOf(s).ok ? 1 : 0; }

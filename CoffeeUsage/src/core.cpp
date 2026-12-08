@@ -1,7 +1,12 @@
 #include "core.hpp"
 
 #include <CoreFoundation/CoreFoundation.h>
+#include <CommonCrypto/CommonCryptor.h>
+#include <CommonCrypto/CommonDigest.h>
+#include <CommonCrypto/CommonKeyDerivation.h>
 #include <Security/Security.h>
+#include <dirent.h>
+#include <sqlite3.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -187,6 +192,128 @@ static std::string keychainRead(const char* service, const char* account, bool a
   return out;
 }
 #pragma clang diagnostic pop
+
+// ---------------------------------------------------------------- browser cookies
+
+// Chrome-family cookies for a host, decrypted with the "Chrome Safe Storage"
+// Keychain item. Muse's quota API only accepts the dev.meta.ai browser session;
+// the CLI login response omits quotas while the 5-hour window is idle.
+
+static std::mutex gChromeKeyMu;
+static std::string gChromeKey;
+static bool gChromeKeyLoaded = false;
+
+static std::string chromeCookieKey(bool interactive, bool* needsUI) {
+  std::lock_guard<std::mutex> l(gChromeKeyMu);
+  if (!gChromeKeyLoaded) {
+    OSStatus st = 0;
+    gChromeKey = keychainRead("Chrome Safe Storage", "Chrome", interactive, &st);
+    if (st == errSecInteractionNotAllowed) {
+      if (needsUI) *needsUI = true;
+      return {};
+    }
+    if (!gChromeKey.empty()) {
+      unsigned char derived[kCCKeySizeAES128];
+      if (CCKeyDerivationPBKDF(kCCPBKDF2, gChromeKey.data(), gChromeKey.size(),
+                               (const uint8_t*)"saltysalt", 9, kCCPRFHmacAlgSHA1, 1003, derived,
+                               sizeof derived) != kCCSuccess) {
+        gChromeKey.clear();
+      } else {
+        gChromeKey.assign((const char*)derived, sizeof derived);
+      }
+    }
+    gChromeKeyLoaded = true;
+  }
+  return gChromeKey;
+}
+
+static bool cookieHostMatches(const std::string& cookieHost, const std::string& host) {
+  if (cookieHost == host) return true;
+  if (cookieHost.empty() || cookieHost[0] != '.') return false;
+  std::string_view domain(cookieHost);
+  domain.remove_prefix(1);
+  if (host == domain) return true;
+  return host.size() > cookieHost.size() &&
+         host.compare(host.size() - cookieHost.size(), cookieHost.size(), cookieHost) == 0;
+}
+
+static std::string decryptChromeCookie(const std::string& enc, const std::string& host,
+                                       const std::string& key) {
+  if (enc.size() < 3 + 16 || key.size() != kCCKeySizeAES128) return {};
+  std::string_view data(enc);
+  if (data.substr(0, 3) == "v10" || data.substr(0, 3) == "v11") data.remove_prefix(3);
+  unsigned char iv[kCCBlockSizeAES128];
+  memset(iv, ' ', sizeof iv);
+  std::string out(data.size(), '\0');
+  size_t outLen = 0;
+  CCCryptorStatus st = CCCrypt(kCCDecrypt, kCCAlgorithmAES, kCCOptionPKCS7Padding, key.data(), key.size(),
+                               iv, data.data(), data.size(), out.data(), out.size(), &outLen);
+  if (st != kCCSuccess) return {};
+  out.resize(outLen);
+  // Chrome 130+ prefixes the plaintext with SHA-256(host_key).
+  if (out.size() >= 32) {
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(host.data(), (CC_LONG)host.size(), digest);
+    if (memcmp(out.data(), digest, sizeof digest) == 0) out.erase(0, sizeof digest);
+  }
+  return out;
+}
+
+static std::string chromeCookiesInProfile(const std::string& dbPath, const std::string& host,
+                                          bool interactive, bool* needsUI) {
+  std::string key = chromeCookieKey(interactive, needsUI);
+  if (key.empty()) return {};
+  sqlite3* db = nullptr;
+  std::string header;
+  if (sqlite3_open_v2(dbPath.c_str(), &db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
+    if (db) sqlite3_close(db);
+    return {};
+  }
+  sqlite3_busy_timeout(db, 1000);
+  sqlite3_stmt* stmt = nullptr;
+  const char* sql = "SELECT host_key, name, value, encrypted_value, expires_utc FROM cookies";
+  if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) == SQLITE_OK) {
+    int64_t now = nowSec();
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+      std::string cookieHost = (const char*)sqlite3_column_text(stmt, 0);
+      if (!cookieHostMatches(cookieHost, host)) continue;
+      int64_t expires = sqlite3_column_int64(stmt, 4);
+      if (expires > 0 && expires / 1000000 - 11644473600LL <= now) continue;
+      std::string name = (const char*)sqlite3_column_text(stmt, 1);
+      std::string value = (const char*)sqlite3_column_text(stmt, 2);
+      const void* enc = sqlite3_column_blob(stmt, 3);
+      int encLen = sqlite3_column_bytes(stmt, 3);
+      if (encLen > 0) value = decryptChromeCookie(std::string((const char*)enc, (size_t)encLen), cookieHost, key);
+      if (name.empty() || value.empty()) continue;
+      if (!header.empty()) header += "; ";
+      header += name + "=" + value;
+    }
+    sqlite3_finalize(stmt);
+  }
+  sqlite3_close(db);
+  return header;
+}
+
+static std::string browserCookieHeader(const std::string& host, bool interactive, bool* needsUI) {
+  std::string root = home() + "/Library/Application Support/Google/Chrome";
+  DIR* dir = opendir(root.c_str());
+  if (!dir) return {};
+  std::vector<std::string> profiles, others;
+  while (dirent* e = readdir(dir)) {
+    std::string name = e->d_name;
+    if (name == "." || name == "..") continue;
+    std::string cookies = root + "/" + name + "/Cookies";
+    if (access(cookies.c_str(), R_OK) != 0) continue;
+    (name == "Default" ? profiles : others).push_back(cookies);
+  }
+  closedir(dir);
+  profiles.insert(profiles.end(), others.begin(), others.end());
+  for (const auto& db : profiles) {
+    std::string header = chromeCookiesInProfile(db, host, interactive, needsUI);
+    if (!header.empty()) return header;
+  }
+  return {};
+}
 
 static const char* kOwnService = "UsageBar API keys";
 
@@ -452,39 +579,78 @@ static Plan planMuse(bool interactive) {
     p.seed.email = m["user_email"].str();
     inlineTok = m["access_token"].str();
   }
-  std::lock_guard<std::mutex> l(gCredMu);
-  std::string tok = inlineTok.empty() ? gMuseToken : inlineTok;
-  int64_t now = nowSec();
-  if (tok.empty() && (interactive || now >= gMuseKeychainDeniedUntil)) {
-    OSStatus st = 0;
-    std::string kc = keychainRead("ai.meta.dev.credentials", "meta", interactive, &st);
-    if (!kc.empty()) {
-      json::Doc k(kc);
-      tok = k.root()["access_token"].str();
-      if (tok.empty() && kc.rfind("dca:", 0) == 0) tok = kc;  // raw token form
-      gMuseToken = tok;
-    } else if (st == errSecInteractionNotAllowed) {
-      p.error = "Keychain access needed — open the menu and click Refresh, then choose “Always Allow”.";
+  {
+    std::lock_guard<std::mutex> l(gCredMu);
+    std::string tok = inlineTok.empty() ? gMuseToken : inlineTok;
+    int64_t now = nowSec();
+    if (tok.empty() && (interactive || now >= gMuseKeychainDeniedUntil)) {
+      OSStatus st = 0;
+      std::string kc = keychainRead("ai.meta.dev.credentials", "meta", interactive, &st);
+      if (!kc.empty()) {
+        json::Doc k(kc);
+        tok = k.root()["access_token"].str();
+        if (tok.empty() && kc.rfind("dca:", 0) == 0) tok = kc;  // raw token form
+        gMuseToken = tok;
+      } else if (st == errSecInteractionNotAllowed) {
+        p.error = "Keychain access needed — open the menu and click Refresh, then choose “Always Allow”.";
+        p.authProblem = true;
+        return p;
+      } else if (st == errSecUserCanceled || st == errSecAuthFailed) {
+        gMuseKeychainDeniedUntil = now + 6 * 3600;
+      }
+    }
+    if (tok.rfind("dca:", 0) != 0) {
+      p.error = loggedIn ? "Muse needs a device-code login. Run `muse login` again." : "Not signed in. Run `muse login`.";
       p.authProblem = true;
       return p;
-    } else if (st == errSecUserCanceled || st == errSecAuthFailed) {
-      gMuseKeychainDeniedUntil = now + 6 * 3600;
     }
+    Request r;
+    r.method = "POST";
+    r.url = "https://api.meta.ai/muse-code/key";
+    r.body = "{}";
+    auth(r, tok);
+    r.headers.push_back({"x-api-version", "1.0.0"});
+    r.headers.push_back({"Content-Type", "application/json"});
+    r.headers.push_back({"Accept", "application/json"});
+    p.reqs.push_back(std::move(r));
   }
-  if (tok.rfind("dca:", 0) != 0) {
-    p.error = loggedIn ? "Muse needs a device-code login. Run `muse login` again." : "Not signed in. Run `muse login`.";
-    p.authProblem = true;
-    return p;
+
+  // The CLI login omits quotas while the 5h window is idle; the dev.meta.ai
+  // browser session has the same subscription's 5h and weekly blocks.
+  bool needsUI = false;
+  std::string cookies = browserCookieHeader("dev.meta.ai", interactive, &needsUI);
+  if (needsUI) {
+    p.seed.notes.push_back("Allow Chrome cookie access in Keychain to show the weekly block.");
   }
-  Request r;
-  r.method = "POST";
-  r.url = "https://api.meta.ai/muse-code/key";
-  r.body = "{}";
-  auth(r, tok);
-  r.headers.push_back({"x-api-version", "1.0.0"});
-  r.headers.push_back({"Content-Type", "application/json"});
-  r.headers.push_back({"Accept", "application/json"});
-  p.reqs.push_back(std::move(r));
+  if (!cookies.empty()) {
+    Request teams;
+    teams.url = "https://dev.meta.ai/api/portal/teams";
+    teams.headers.push_back({"Cookie", cookies});
+    teams.headers.push_back({"Accept", "application/json"});
+    p.reqs.push_back(teams);
+    p.nextRequests = [cookies](const std::vector<Response>& rs) {
+      std::vector<Request> out;
+      if (rs.size() < 2 || rs[1].status != 200) return out;
+      json::Doc d(rs[1].body);
+      int n = 0;
+      for (auto team : d.root()["teams"]) {
+        if (n++ >= 10) break;
+        std::string id = team["team_id"].str();
+        if (id.empty() && team["team_id"].isNum()) {
+          char b[32];
+          snprintf(b, sizeof b, "%.0f", team["team_id"].num());
+          id = b;
+        }
+        if (id.empty()) continue;
+        Request q;
+        q.url = "https://dev.meta.ai/api/portal/teams/" + id + "/subscription-quota";
+        q.headers.push_back({"Cookie", cookies});
+        q.headers.push_back({"Accept", "application/json"});
+        out.push_back(std::move(q));
+      }
+      return out;
+    };
+  }
   return p;
 }
 
@@ -704,25 +870,68 @@ static void parseGrok(Snapshot& s, const json::V& billing, const json::V& settin
   if (!tier.empty()) s.plan = tier;
 }
 
-static void parseMuse(Snapshot& s, const json::V& r) {
+static bool museWebQuota(Snapshot& s, const json::V& q, int64_t now) {
+  if (!q.isObj()) return false;
+  std::string tier = q["tier"].str();
+  if (!s.plan.empty() && !tier.empty() && tier != s.plan) return false;
+  double weeklyUsed = q["weekly_weighted_used"].num(-1);
+  double weeklyLimit = q["weekly_weighted_limit"].num(-1);
+  int64_t weeklyReset = timeValue(q["weekly_resets_at"]);
+  // A weekly block without a future reset is stale; show nothing rather than an old reading.
+  if (weeklyUsed < 0 || weeklyLimit <= 0 || weeklyReset <= now) return false;
+  double windowUsed = q["window_weighted_used"].num(0);
+  double windowLimit = q["window_weighted_limit"].num(-1);
+  double windowMins = q["window_duration_secs"].num(-1) / 60;
+  if (windowLimit <= 0 || windowMins < 1) return false;
+  int64_t windowReset = timeValue(q["window_resets_at"]);
+  double windowPct = std::clamp(windowUsed / windowLimit * 100, 0.0, 100.0);
+  // An idle 5-hour window has no reset time; one whose reset has passed carries no usage.
+  if (windowReset <= now) {
+    if (q["window_resets_at"].isNum() && windowPct > 0) return false;
+    windowReset = 0;
+    windowPct = 0;
+  }
+  Window w;
+  w.label = "5h";
+  w.usedPct = windowPct;
+  w.resetAt = windowReset;
+  w.durationSec = (int64_t)(windowMins * 60);
+  s.windows.push_back(w);
+  Window wk;
+  wk.label = "Weekly";
+  wk.usedPct = std::clamp(weeklyUsed / weeklyLimit * 100, 0.0, 100.0);
+  wk.resetAt = weeklyReset;
+  wk.durationSec = 7 * 86400;
+  s.windows.push_back(wk);
+  return true;
+}
+
+static void parseMuse(Snapshot& s, const json::V& r, const std::vector<Response>& rs, int64_t now) {
   if (r["require_payment"].boolean()) { s.ok = false; s.error = "Muse needs a payment method — finish billing at dev.meta.ai"; return; }
   std::string tier = r["subs_tier_name"].str();
   if (!tier.empty()) s.plan = tier;
   if (!r["is_subs_active"].boolean()) { s.notes.push_back("No active Muse Code subscription (pay-as-you-go)."); return; }
   json::V u = r["subs_usage"];
-  if (!u.isObj()) {
-    Window w;
-    w.label = "Session";
-    w.usedPct = 0;
-    w.durationSec = 5 * 3600;
-    s.windows.push_back(w);
-    s.notes.push_back("5h window idle — weekly quota not included in this response.");
+  if (u.isObj()) {
+    json::V win = u["window"], wk = u["weekly"];
+    int64_t mins = (int64_t)win["window_duration_mins"].num(300);
+    addWindow(s, "5h", win, "used_percent", "resets_at", mins * 60, true);
+    addWindow(s, "Weekly", wk, "used_percent", "resets_at", 7 * 86400, true);
     return;
   }
-  json::V win = u["window"], wk = u["weekly"];
-  int64_t mins = (int64_t)win["window_duration_mins"].num(300);
-  addWindow(s, windowLabel(mins * 60), win, "used_percent", "resets_at", mins * 60, true);
-  addWindow(s, "Weekly", wk, "used_percent", "resets_at", 7 * 86400, true);
+  for (size_t i = 2; i < rs.size(); ++i) {
+    if (rs[i].status != 200) continue;
+    json::Doc d(rs[i].body);
+    if (museWebQuota(s, d.root()["subscription_quota"], now)) return;
+  }
+  Window w;
+  w.label = "5h";
+  w.usedPct = 0;
+  w.durationSec = 5 * 3600;
+  s.windows.push_back(w);
+  if (s.notes.empty()) {
+    s.notes.push_back("5h window idle — weekly quota needs a dev.meta.ai browser session in Chrome.");
+  }
 }
 
 static void parseAntigravity(Snapshot& s, const Response& reply) {
@@ -770,6 +979,13 @@ static void parseAntigravity(Snapshot& s, const Response& reply) {
   if (!s.ok) s.error = "No quota data returned by agy.";
 }
 
+Plan followUp(const Plan& plan, const std::vector<Response>& rs) {
+  Plan next;
+  next.pid = plan.pid;
+  if (plan.nextRequests) next.reqs = plan.nextRequests(rs);
+  return next;
+}
+
 Snapshot parse(const Plan& plan, const std::vector<Response>& rs, int64_t now) {
   Snapshot s = plan.seed;
   s.updatedAt = now;
@@ -795,7 +1011,7 @@ Snapshot parse(const Plan& plan, const std::vector<Response>& rs, int64_t now) {
     case PID::Claude: parseClaude(s, d0.root()); break;
     case PID::Codex: parseCodex(s, d0.root()); break;
     case PID::DeepSeek: parseDeepSeek(s, d0.root()); break;
-    case PID::Muse: parseMuse(s, d0.root()); break;
+    case PID::Muse: parseMuse(s, d0.root(), rs, now); break;
     case PID::OpenRouter: {
       json::Doc d1(rs.size() > 1 ? std::string_view(rs[1].body) : std::string_view());
       parseOpenRouter(s, d0.root(), second(d1));

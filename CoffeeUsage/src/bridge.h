@@ -44,6 +44,9 @@ typedef struct {
   size_t err_len;
 } UBResponse;
 
+// Second request batch derived from the first batch's responses (may be empty).
+UBPlan* ub_plan_followup(const UBPlan* plan, const UBResponse* rs, int n);
+
 // Parsed snapshot. Opaque to Swift (only ever passed back as a pointer);
 // freed with ub_snapshot_free. The dummy body makes the type importable.
 typedef struct UBSnapshot { int _opaque; } UBSnapshot;

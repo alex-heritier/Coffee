@@ -19,7 +19,7 @@ for arch in arm64 x86_64; do
   clang++ "build/core-$arch.o" "build/bridge-$arch.o" "build/app-$arch.o" \
     -arch "$arch" -mmacosx-version-min=13.0 -L "$sdk/usr/lib/swift" \
     -rpath /usr/lib/swift -framework Cocoa -framework Security \
-    -framework ServiceManagement -o "build/CoffeeUsage-$arch"
+    -framework ServiceManagement -lsqlite3 -o "build/CoffeeUsage-$arch"
 done
 
 lipo -create build/CoffeeUsage-arm64 build/CoffeeUsage-x86_64 \

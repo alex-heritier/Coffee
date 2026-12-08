@@ -2,6 +2,7 @@
 // credential discovery, pace math, and formatting. No Objective-C here.
 #pragma once
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -60,10 +61,15 @@ struct Plan {
   std::string error;     // non-empty: no requests, show this
   bool authProblem = false;
   Snapshot seed;         // identity fields known locally (email/plan)
+  // Optional second batch, built from the first batch's responses (e.g. a URL
+  // that needs an id discovered in the first response). Empty when none.
+  std::function<std::vector<Request>(const std::vector<Response>&)> nextRequests;
 };
 
 // Build requests. `interactive` allows Keychain prompts for third-party items.
 Plan buildPlan(PID p, bool interactive);
+// Build the next request batch, if the plan has one; otherwise an empty plan.
+Plan followUp(const Plan& plan, const std::vector<Response>& rs);
 // Parse responses (same order as plan.reqs).
 Snapshot parse(const Plan& plan, const std::vector<Response>& rs, int64_t now);
 

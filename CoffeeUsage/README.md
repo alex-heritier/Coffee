@@ -27,7 +27,7 @@ For a standalone build without npm, run `sh build.sh` inside `CoffeeUsage/`. The
 | Claude     | Claude Code login (`~/.claude/.credentials.json` or Keychain `Claude Code-credentials`) |
 | Codex      | `~/.codex/auth.json` (`$CODEX_HOME`) |
 | Grok       | `~/.grok/auth.json` |
-| Muse Code  | `~/.config/muse/auth.json` + Keychain `ai.meta.dev.credentials` |
+| Muse Code  | `~/.config/muse/auth.json` + Keychain `ai.meta.dev.credentials`; Chrome cookies for `dev.meta.ai` when the login omits quotas |
 | DeepSeek   | API key → menu → *Set API Key…* (stored in Keychain) |
 | OpenRouter | API key → menu → *Set API Key…* (stored in Keychain) |
 
@@ -47,7 +47,7 @@ One-time setup:
 
 1. Open Keychain Access → Certificate Assistant → Create a Certificate. Name it e.g. `CoffeeUsage Local`, set Identity Type to Self Signed Root and Certificate Type to Code Signing, then create it.
 2. Build with that identity from the repository root: `CODESIGN_ID="CoffeeUsage Local" npm run build:coffeeusage`. To re-sign an existing build without recompiling: `CODESIGN_ID="CoffeeUsage Local" npm run resign:coffeeusage`. Set `CODESIGN_ID` on each build to keep the same identity; the default is ad-hoc signing.
-3. Launch, click **Refresh**, and choose **Always Allow** for each Keychain item (Claude's login, Muse's login, and your API-key items if asked).
+3. Launch, click **Refresh**, and choose **Always Allow** for each Keychain item (Claude's login, Muse's login, Chrome's cookie key, and your API-key items if asked).
 
 After that, rebuilds keep the same identity and macOS stops asking.
 
@@ -61,6 +61,7 @@ After that, rebuilds keep the same identity and macOS stops asking.
 
 - Click a provider tab to show that provider in the menu bar. The choice persists. Overview doesn't change it.
 - Each quota shows how much is left and when it resets. Balance-only providers show their credit balance.
+- Muse's CLI login omits quotas while the 5-hour window is idle, so CoffeeUsage also reads the `dev.meta.ai` subscription quota through your signed-in Chrome profile. Reading Chrome cookies uses the `Chrome Safe Storage` Keychain item; approve it once like the other items.
 - "Plan renews" isn't shown. It's only available from Claude's web dashboard (browser cookies), which this app doesn't read.
 
 CoffeeUsage retains the original `local.usagebar` bundle identifier, `UsageBar API keys` Keychain service, and `~/Library/Application Support/UsageBar` data directory so existing settings, API keys, and learned quota history remain available.
