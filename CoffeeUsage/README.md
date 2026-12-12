@@ -1,7 +1,7 @@
 # CoffeeUsage
 
 A lightweight macOS menu bar app that shows how much of your coding agents' plan limits you have left. A resource-efficient reimplementation of the CodexBar idea, using a C++ core and AppKit shell.
-Providers: Codex, Claude, DeepSeek, Antigravity, Grok, Muse Code, OpenRouter.
+Providers: Codex, Claude, DeepSeek, Antigravity, Cursor, Muse Code, OpenRouter.
 
 - **C++ core** (`src/core.cpp`, `src/json.hpp`): credential discovery, request building, JSON parsing, pace math.
 - **Thin Swift shell** (`src/app.swift`, via the plain-C `src/bridge.h` / `src/bridge.cpp`): status item, arrowless panel drawn directly with CoreGraphics (no SwiftUI), URLSession.
@@ -23,10 +23,10 @@ For a standalone build without npm, run `sh build.sh` inside `CoffeeUsage/`. The
 
 | Provider   | Source |
 |------------|--------|
-| Antigravity | Signed-in Antigravity CLI (`agy -p /usage --output-format json`) |
+| Antigravity | Signed-in Antigravity CLI (`agy -p /usage --output-format json`, credits via `agy -p /credits --output-format json` when available) |
 | Claude     | Claude Code login (`~/.claude/.credentials.json` or Keychain `Claude Code-credentials`) |
 | Codex      | `~/.codex/auth.json` (`$CODEX_HOME`) |
-| Grok       | `~/.grok/auth.json` |
+| Cursor     | Signed-in Cursor app (`~/Library/Application Support/Cursor/User/globalStorage/state.vscdb`), or the cursor.com Chrome session when the app token is missing or expired |
 | Muse Code  | `~/.config/muse/auth.json` + Keychain `ai.meta.dev.credentials`; Chrome cookies for `dev.meta.ai` when the login omits quotas |
 | DeepSeek   | API key → menu → *Set API Key…* (stored in Keychain) |
 | OpenRouter | API key → menu → *Set API Key…* (stored in Keychain) |
@@ -61,6 +61,7 @@ After that, rebuilds keep the same identity and macOS stops asking.
 
 - Click a provider tab to show that provider in the menu bar. The choice persists. Overview doesn't change it.
 - Each quota shows how much is left and when it resets. Balance-only providers show their credit balance.
+- Codex shows its credit balance and banked stored resets, with the next reset expiry when the reset inventory answers. Antigravity shows its AI credit balance when `agy` answers `/credits`. Credits a provider does not report are omitted.
 - Muse's CLI login omits quotas while the 5-hour window is idle, so CoffeeUsage also reads the `dev.meta.ai` subscription quota through your signed-in Chrome profile. Reading Chrome cookies uses the `Chrome Safe Storage` Keychain item; approve it once like the other items.
 - "Plan renews" isn't shown. It's only available from Claude's web dashboard (browser cookies), which this app doesn't read.
 

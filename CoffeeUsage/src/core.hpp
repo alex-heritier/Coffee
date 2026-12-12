@@ -9,7 +9,7 @@
 
 namespace ub {
 
-enum class PID : int { Codex = 0, Claude, DeepSeek, Grok, Muse, OpenRouter, Antigravity, Count };
+enum class PID : int { Codex = 0, Claude, DeepSeek, Cursor, Muse, OpenRouter, Antigravity, Count };
 constexpr int kProviderCount = (int)PID::Count;
 
 struct ProviderInfo {

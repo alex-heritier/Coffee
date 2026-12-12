@@ -30,7 +30,7 @@ static const ProviderInfo kInfo[kProviderCount] = {
     {"codex", "Codex", "hexagon", 0x49A3B0, false, nullptr},
     {"claude", "Claude", "asterisk", 0xCC7D5E, false, nullptr},
     {"deepseek", "DeepSeek", "fish", 0x4D6BFE, true, "platform.deepseek.com/api_keys"},
-    {"grok", "Grok", "slash.circle", 0x2E9E7E, false, nullptr},
+    {"cursor", "Cursor", "cursorarrow.rays", 0x8E8E8E, false, nullptr},
     {"muse", "Muse Code", "infinity", 0x0866FF, false, nullptr},
     {"openrouter", "OpenRouter", "arrow.triangle.branch", 0x6467F2, true, "openrouter.ai/settings/keys"},
     {"antigravity", "Antigravity", "sparkles", 0x4285F4, false, nullptr},
@@ -203,6 +203,16 @@ static std::mutex gChromeKeyMu;
 static std::string gChromeKey;
 static bool gChromeKeyLoaded = false;
 
+// Electron/Chromium safe-storage key: PBKDF2-HMAC-SHA1 of the Keychain
+// password, salt "saltysalt", 1003 rounds, AES-128 key.
+static std::string deriveChromiumKey(const std::string& password) {
+  unsigned char derived[kCCKeySizeAES128];
+  if (CCKeyDerivationPBKDF(kCCPBKDF2, password.data(), password.size(), (const uint8_t*)"saltysalt", 9,
+                           kCCPRFHmacAlgSHA1, 1003, derived, sizeof derived) != kCCSuccess)
+    return {};
+  return std::string((const char*)derived, sizeof derived);
+}
+
 static std::string chromeCookieKey(bool interactive, bool* needsUI) {
   std::lock_guard<std::mutex> l(gChromeKeyMu);
   if (!gChromeKeyLoaded) {
@@ -212,16 +222,7 @@ static std::string chromeCookieKey(bool interactive, bool* needsUI) {
       if (needsUI) *needsUI = true;
       return {};
     }
-    if (!gChromeKey.empty()) {
-      unsigned char derived[kCCKeySizeAES128];
-      if (CCKeyDerivationPBKDF(kCCPBKDF2, gChromeKey.data(), gChromeKey.size(),
-                               (const uint8_t*)"saltysalt", 9, kCCPRFHmacAlgSHA1, 1003, derived,
-                               sizeof derived) != kCCSuccess) {
-        gChromeKey.clear();
-      } else {
-        gChromeKey.assign((const char*)derived, sizeof derived);
-      }
-    }
+    if (!gChromeKey.empty()) gChromeKey = deriveChromiumKey(gChromeKey);
     gChromeKeyLoaded = true;
   }
   return gChromeKey;
@@ -237,8 +238,11 @@ static bool cookieHostMatches(const std::string& cookieHost, const std::string& 
          host.compare(host.size() - cookieHost.size(), cookieHost.size(), cookieHost) == 0;
 }
 
-static std::string decryptChromeCookie(const std::string& enc, const std::string& host,
-                                       const std::string& key) {
+// Decrypts a Chromium/Electron safe-storage value ("v10"/"v11" prefix,
+// AES-128-CBC, IV of spaces). Chrome 130+ also prefixes plaintext with
+// SHA-256(host); pass an empty host for other Electron apps (Cursor).
+static std::string decryptChromiumValue(const std::string& enc, const std::string& host,
+                                        const std::string& key) {
   if (enc.size() < 3 + 16 || key.size() != kCCKeySizeAES128) return {};
   std::string_view data(enc);
   if (data.substr(0, 3) == "v10" || data.substr(0, 3) == "v11") data.remove_prefix(3);
@@ -283,7 +287,7 @@ static std::string chromeCookiesInProfile(const std::string& dbPath, const std::
       std::string value = (const char*)sqlite3_column_text(stmt, 2);
       const void* enc = sqlite3_column_blob(stmt, 3);
       int encLen = sqlite3_column_bytes(stmt, 3);
-      if (encLen > 0) value = decryptChromeCookie(std::string((const char*)enc, (size_t)encLen), cookieHost, key);
+      if (encLen > 0) value = decryptChromiumValue(std::string((const char*)enc, (size_t)encLen), cookieHost, key);
       if (name.empty() || value.empty()) continue;
       if (!header.empty()) header += "; ";
       header += name + "=" + value;
@@ -370,6 +374,7 @@ static ClaudeCred gClaude;
 static int64_t gClaudeKeychainDeniedUntil = 0;
 static std::string gMuseToken;
 static int64_t gMuseKeychainDeniedUntil = 0;
+static int64_t gCursorKeychainDeniedUntil = 0;
 
 static bool parseClaudeCred(const std::string& raw, ClaudeCred& c) {
   json::Doc d(raw);
@@ -495,6 +500,23 @@ static Plan planCodex() {
   r.headers.push_back({"User-Agent", "codex-cli"});
   r.headers.push_back({"Accept", "application/json"});
   p.reqs.push_back(std::move(r));
+  // Banked resets: the usage summary carries the count; fetch per-credit
+  // expiries only when it reports any. Failure keeps the count.
+  p.nextRequests = [tok, acct](const std::vector<Response>& rs) {
+    std::vector<Request> out;
+    if (rs.empty() || rs[0].status != 200) return out;
+    json::Doc d(rs[0].body);
+    json::V rc = d.root()["rate_limit_reset_credits"]["available_count"];
+    if ((!(rc.isNum() || rc.isStr())) || rc.num(-1) <= 0) return out;
+    Request q;
+    q.url = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits";
+    auth(q, tok);
+    if (!acct.empty()) q.headers.push_back({"ChatGPT-Account-Id", acct});
+    q.headers.push_back({"User-Agent", "codex-cli"});
+    q.headers.push_back({"Accept", "application/json"});
+    out.push_back(std::move(q));
+    return out;
+  };
   return p;
 }
 
@@ -532,37 +554,115 @@ static Plan planKey(PID pid, bool interactive) {
   return p;
 }
 
-static Plan planGrok() {
-  Plan p;
-  std::string raw;
-  if (!readFile(home() + "/.grok/auth.json", raw)) { p.error = "Not signed in. Run `grok` and log in."; p.authProblem = true; return p; }
-  json::Doc d(raw);
-  std::string tok;
-  int64_t exp = 0;
-  for (auto e : d.root()) {
-    std::string k = e["key"].str();
-    if (k.empty()) continue;
-    tok = k;
-    p.seed.email = e["email"].str();
-    exp = timeValue(e["expires_at"]);
-    break;
+// Cursor keeps its login in the app's global-state database: a plain JWT in
+// older versions, or Electron safe-storage ciphertext ("cursor-safe-storage:v1:"
+// plus base64) from 3.27 on. Read-only; opening with immutable=1 when the WAL
+// is empty avoids creating sidecar files in Cursor's directory.
+static std::string cursorDbValue(sqlite3* db, const char* key) {
+  sqlite3_stmt* stmt = nullptr;
+  const char* sql = "SELECT value FROM ItemTable WHERE key = ? LIMIT 1";
+  if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK) return {};
+  sqlite3_bind_text(stmt, 1, key, -1, SQLITE_TRANSIENT);
+  std::string out;
+  if (sqlite3_step(stmt) == SQLITE_ROW) {
+    const void* blob = sqlite3_column_blob(stmt, 0);
+    int n = sqlite3_column_bytes(stmt, 0);
+    if (blob && n > 0) out.assign((const char*)blob, (size_t)n);
   }
-  if (tok.empty()) { p.error = "Not signed in. Run `grok` and log in."; p.authProblem = true; return p; }
-  if (exp && exp <= nowSec()) {
-    p.error = "Grok login expired. Run `grok` once to refresh it.";
+  sqlite3_finalize(stmt);
+  return out;
+}
+
+static std::string cursorAppToken(bool interactive, bool* needsUI, std::string& email) {
+  std::string path = home() + "/Library/Application Support/Cursor/User/globalStorage/state.vscdb";
+  struct stat st {};
+  bool walEmpty = stat((path + "-wal").c_str(), &st) != 0 || st.st_size == 0;
+  sqlite3* db = nullptr;
+  auto openDb = [&](bool immutable) {
+    if (db) { sqlite3_close(db); db = nullptr; }
+    std::string uri = immutable ? "file:" + path + "?mode=ro&immutable=1" : "file:" + path + "?mode=ro";
+    int flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_URI;
+    return sqlite3_open_v2(uri.c_str(), &db, flags, nullptr) == SQLITE_OK;
+  };
+  bool opened = openDb(walEmpty);
+  if (!opened && !walEmpty) opened = openDb(true);
+  if (!opened) {
+    if (db) sqlite3_close(db);
+    return {};
+  }
+  sqlite3_busy_timeout(db, 1000);
+  std::string tok = cursorDbValue(db, "cursorAuth/accessToken");
+  email = cursorDbValue(db, "cursorAuth/cachedEmail");
+  sqlite3_close(db);
+  while (!tok.empty() && (tok.back() == '\n' || tok.back() == '\r' || tok.back() == ' ')) tok.pop_back();
+  const std::string prefix = "cursor-safe-storage:v1:";
+  if (tok.rfind(prefix, 0) != 0) return tok;
+  std::string enc = b64urlDecode(std::string_view(tok).substr(prefix.size()));
+  std::lock_guard<std::mutex> l(gCredMu);
+  for (const char* account : {"Cursor Key", "Cursor"}) {
+    int64_t now = nowSec();
+    if (!interactive && now < gCursorKeychainDeniedUntil) break;
+    OSStatus kst = 0;
+    std::string pw = keychainRead("Cursor Safe Storage", account, interactive, &kst);
+    if (pw.empty()) {
+      if (kst == errSecInteractionNotAllowed) {
+        if (needsUI) *needsUI = true;
+        return {};
+      }
+      if (kst == errSecUserCanceled || kst == errSecAuthFailed) gCursorKeychainDeniedUntil = now + 6 * 3600;
+      continue;
+    }
+    std::string plain = decryptChromiumValue(enc, "", deriveChromiumKey(pw));
+    if (!plain.empty()) return plain;
+  }
+  return {};
+}
+
+static bool cursorJwtUser(const std::string& tok, int64_t& exp, std::string& userId) {
+  std::string payload = jwtPayload(tok);
+  if (payload.empty()) return false;
+  json::Doc d(payload);
+  exp = (int64_t)d.root()["exp"].num();
+  std::string sub = d.root()["sub"].str();
+  size_t bar = sub.rfind('|');
+  userId = bar == std::string::npos ? sub : sub.substr(bar + 1);
+  if (userId.empty()) return false;
+  for (char c : userId) {
+    bool ok = isalnum((unsigned char)c) || c == '.' || c == '_' || c == '-';
+    if (!ok) return false;
+  }
+  return exp > 0;
+}
+
+static Plan planCursor(bool interactive) {
+  Plan p;
+  bool needsUI = false;
+  std::string email;
+  std::string tok = cursorAppToken(interactive, &needsUI, email);
+  std::string cookie;
+  int64_t exp = 0;
+  std::string uid;
+  if (!tok.empty() && cursorJwtUser(tok, exp, uid) && exp > nowSec() + 60) {
+    cookie = "WorkosCursorSessionToken=" + uid + "%3A%3A" + tok;
+    p.seed.email = email;
+  } else {
+    // No usable app session (missing, expired, or sealed without Keychain
+    // access): fall back to the cursor.com browser session in Chrome.
+    bool cookieNeedsUI = false;
+    cookie = browserCookieHeader("cursor.com", interactive, &cookieNeedsUI);
+    if (needsUI || cookieNeedsUI) needsUI = true;
+  }
+  if (cookie.empty()) {
+    p.error = needsUI ? "Keychain access needed: open the menu and click Refresh, then choose Always Allow."
+                      : "Not signed in. Open Cursor and sign in, or sign in to cursor.com in Chrome.";
     p.authProblem = true;
     return p;
   }
-  auto mk = [&](const char* url) {
-    Request r;
-    r.url = url;
-    auth(r, tok);
-    r.headers.push_back({"x-xai-token-auth", "xai-grok-cli"});
-    r.headers.push_back({"Accept", "application/json"});
-    return r;
-  };
-  p.reqs.push_back(mk("https://cli-chat-proxy.grok.com/v1/billing?format=credits"));
-  p.reqs.push_back(mk("https://cli-chat-proxy.grok.com/v1/settings"));
+  Request r;
+  r.url = "https://cursor.com/api/usage-summary";
+  r.headers.push_back({"Cookie", cookie});
+  r.headers.push_back({"Accept", "application/json"});
+  p.reqs.push_back(std::move(r));
   return p;
 }
 
@@ -661,7 +761,7 @@ Plan buildPlan(PID pid, bool interactive) {
     case PID::Codex: p = planCodex(); break;
     case PID::DeepSeek:
     case PID::OpenRouter: p = planKey(pid, interactive); break;
-    case PID::Grok: p = planGrok(); break;
+    case PID::Cursor: p = planCursor(interactive); break;
     case PID::Muse: p = planMuse(interactive); break;
     case PID::Antigravity: break;  // usage comes from the local agy CLI
     default: p.error = "Unknown provider";
@@ -678,7 +778,7 @@ static std::string httpError(const Response& r, PID pid) {
     switch (pid) {
       case PID::Claude: return "Claude rejected the login (HTTP " + std::to_string(r.status) + "). Run `claude` to refresh it.";
       case PID::Codex: return "Codex rejected the login. Run `codex` to refresh it.";
-      case PID::Grok: return "Grok rejected the login. Run `grok` to refresh it.";
+      case PID::Cursor: return "Cursor rejected the login. Open Cursor and sign in again.";
       case PID::Muse: return "Muse rejected the login. Run `muse login` again.";
       default: return "API key rejected (HTTP " + std::to_string(r.status) + ").";
     }
@@ -726,7 +826,7 @@ static void parseClaude(Snapshot& s, const json::V& r) {
   if (s.windows.empty()) s.notes.push_back("No plan limits reported for this account.");
 }
 
-static void parseCodex(Snapshot& s, const json::V& r) {
+static void parseCodex(Snapshot& s, const json::V& r, const json::V& resetCredits) {
   std::string pt = r["plan_type"].str();
   if (!pt.empty()) s.plan = titleCase(pt);
   json::V rl = r["rate_limit"];
@@ -753,6 +853,38 @@ static void parseCodex(Snapshot& s, const json::V& r) {
       snprintf(b, sizeof b, "Credits: %.0f", cr["balance"].num());
       s.notes.push_back(b);
     }
+  }
+  // Stored resets: count from the usage summary; next expiry from the
+  // optional inventory reply (available, unexpired entries only).
+  int64_t count = -1;
+  json::V rc = r["rate_limit_reset_credits"];
+  if (rc.isObj()) {
+    json::V c = rc["available_count"];
+    if (c.isNum() || c.isStr()) count = (int64_t)c.num(-1);
+  }
+  int64_t usable = 0, nextExpiry = 0;
+  if (resetCredits.isObj()) {
+    for (auto credit : resetCredits["credits"]) {
+      if (credit["status"].str() != "available") continue;
+      int64_t exp = timeValue(credit["expires_at"]);
+      if (exp && exp <= now) continue;
+      ++usable;
+      if (exp && (!nextExpiry || exp < nextExpiry)) nextExpiry = exp;
+    }
+    if (count < 0) {
+      json::V c = resetCredits["available_count"];
+      if (c.isNum() || c.isStr()) count = (int64_t)c.num(-1);
+      if (count < 0) count = usable;
+    }
+  }
+  if (count >= 0) {
+    char b[96];
+    if (nextExpiry > now)
+      snprintf(b, sizeof b, "Stored resets: %lld · next expires in %s", (long long)count,
+               fmtDuration(nextExpiry - now).c_str());
+    else
+      snprintf(b, sizeof b, "Stored resets: %lld", (long long)count);
+    s.notes.push_back(b);
   }
 }
 
@@ -826,48 +958,68 @@ static void parseOpenRouter(Snapshot& s, const json::V& key, const json::V& cred
   }
 }
 
-static double valOf(json::V v) { return v.isObj() ? v["val"].num(-1) : v.num(-1); }
+static bool numField(json::V v, double& out) {
+  if (!(v.isNum() || v.isStr())) return false;
+  out = v.num(-1);
+  return out >= 0;
+}
 
-static void parseGrok(Snapshot& s, const json::V& billing, const json::V& settings) {
-  json::V c = billing["config"];
-  if (!c.isObj()) c = billing;
-  double pct = c["creditUsagePercent"].num(-1);
-  if (pct < 0) {
-    double cap = valOf(c["onDemandCap"]), used = valOf(c["onDemandUsed"]);
-    if (cap > 0 && used >= 0) pct = used / cap * 100;
-  }
-  int64_t st = timeValue(c["currentPeriod"]["start"]), en = timeValue(c["currentPeriod"]["end"]);
-  if (!en) { st = timeValue(c["billingPeriodStart"]); en = timeValue(c["billingPeriodEnd"]); }
+static double centsRatio(json::V blk) {
+  double u = -1, l = -1;
+  return numField(blk["used"], u) && numField(blk["limit"], l) && l > 0 ? u / l * 100.0 : -1;
+}
+
+static void parseCursor(Snapshot& s, const json::V& r) {
+  std::string mt = r["membershipType"].str();
+  if (!mt.empty()) s.plan = titleCase(mt);
+  int64_t start = timeValue(r["billingCycleStart"]), end = timeValue(r["billingCycleEnd"]);
+  int64_t dur = (start && end > start) ? end - start : 0;
+  std::string label = dur ? windowLabel(dur) : "Monthly";
+  if (label == "Usage") label = "Monthly";
+  json::V iu = r["individualUsage"], plan = iu["plan"];
+  // Prefer Cursor's own percentages: the cents used/limit ratio is a
+  // different scale (the included limit covers only part of the pool).
+  double total = -1, autoP = -1, apiP = -1;
+  bool hasT = numField(plan["totalPercentUsed"], total);
+  bool hasA = numField(plan["autoPercentUsed"], autoP);
+  bool hasP = numField(plan["apiPercentUsed"], apiP);
+  double pct = -1;
+  if (hasT) pct = total;
+  else if (hasA && hasP) pct = (autoP + apiP) / 2;
+  else if (hasA) pct = autoP;
+  else if (hasP) pct = apiP;
+  else pct = centsRatio(plan);
+  if (pct < 0) pct = centsRatio(iu["overall"]);
+  if (pct < 0) pct = centsRatio(r["teamUsage"]["pooled"]);
   if (pct >= 0) {
     Window w;
-    w.durationSec = (st && en > st) ? en - st : 0;
-    w.label = w.durationSec ? windowLabel(w.durationSec) : "Credits";
-    if (w.label == "Usage") w.label = "Credits";
+    w.label = label;
     w.usedPct = std::clamp(pct, 0.0, 100.0);
-    w.resetAt = en;
+    w.resetAt = end;
+    w.durationSec = dur;
     s.windows.push_back(w);
-  } else if (en > nowSec() && st && st <= nowSec()) {
-    // Proto3 omits zero values: an active period with no usage fields means nothing used yet.
+  } else {
+    s.notes.push_back("No included usage reported for this account.");
+  }
+  auto extra = [&](const char* lbl, double v) {
+    if (v < 0) return;
     Window w;
-    w.durationSec = en - st;
-    w.label = windowLabel(w.durationSec);
-    w.usedPct = 0;
-    w.resetAt = en;
+    w.label = lbl;
+    w.usedPct = std::clamp(v, 0.0, 100.0);
+    w.resetAt = end;
+    w.durationSec = dur;
+    w.inBar = false;
     s.windows.push_back(w);
-    s.notes.push_back("Grok reports no usage this period (0% assumed).");
-  } else if (en) {
-    s.notes.push_back("Usage not reported yet this period");
-  }
-  json::V pb = c["prepaidBalance"];
-  double usd = pb.isObj() ? valOf(pb["usd"]) : -1;
-  if (usd == 0) usd = -1;
-  if (usd >= 0) {
-    s.notes.push_back("Prepaid balance: " + fmtMoney(usd));
-    if (s.windows.empty()) s.barText = fmtMoney(usd);
-  }
-  std::string tier = settings["subscription_tier_display"].str();
-  if (tier.empty()) tier = billing["subscription_tier"].str();
-  if (!tier.empty()) s.plan = tier;
+  };
+  extra("Auto", hasA ? autoP : -1);
+  extra("API", hasP ? apiP : -1);
+  json::V od = iu["onDemand"];
+  double odUsed = 0, odLim = -1;
+  bool hasUsed = numField(od["used"], odUsed);
+  if (numField(od["limit"], odLim))
+    s.notes.push_back("On-demand: " + fmtMoney((hasUsed ? odUsed : 0) / 100.0) + " of " + fmtMoney(odLim / 100.0));
+  else if (hasUsed && odUsed > 0)
+    s.notes.push_back("On-demand: " + fmtMoney(odUsed / 100.0) + " used");
 }
 
 static bool museWebQuota(Snapshot& s, const json::V& q, int64_t now) {
@@ -934,7 +1086,7 @@ static void parseMuse(Snapshot& s, const json::V& r, const std::vector<Response>
   }
 }
 
-static void parseAntigravity(Snapshot& s, const Response& reply) {
+static void parseAntigravity(Snapshot& s, const Response& reply, const Response* creditsReply) {
   if (reply.status != 200) {
     s.error = reply.netError;
     return;
@@ -975,6 +1127,21 @@ static void parseAntigravity(Snapshot& s, const Response& reply) {
       return w.durationSec == 5 * 3600;
     });
   }
+  // AI credits come from a separate `agy -p /credits` reply; absence or
+  // failure there leaves the quota snapshot untouched.
+  if (creditsReply && creditsReply->status == 200) {
+    json::Doc cdoc(creditsReply->body);
+    auto croot = cdoc.root();
+    if (croot["status"].str() == "SUCCESS" && croot["command"]["name"].str() == "credits") {
+      json::V rem = croot["command"]["data"]["remaining_credits"];
+      double v = (rem.isNum() || rem.isStr()) ? rem.num(-1) : -1;
+      if (v >= 0) {
+        char b[64];
+        snprintf(b, sizeof b, "AI credits: %.0f", v);
+        s.notes.push_back(b);
+      }
+    }
+  }
   s.ok = s.hasData = !s.windows.empty();
   if (!s.ok) s.error = "No quota data returned by agy.";
 }
@@ -992,10 +1159,10 @@ Snapshot parse(const Plan& plan, const std::vector<Response>& rs, int64_t now) {
   if (!plan.error.empty()) { s.error = plan.error; return s; }
   if (plan.pid == PID::Antigravity) {
     if (rs.empty()) { s.error = "No response from agy."; return s; }
-    parseAntigravity(s, rs.front());
+    parseAntigravity(s, rs.front(), rs.size() > 1 ? &rs[1] : nullptr);
     return s;
   }
-  // Optional secondary requests (OpenRouter credits, Grok settings) may fail without failing the fetch.
+  // Optional secondary requests (OpenRouter credits, Codex reset inventory) may fail without failing the fetch.
   const Response& r0 = rs.at(0);
   if (r0.status != 200) { s.error = httpError(r0, plan.pid); return s; }
   json::Doc d0(r0.body);
@@ -1009,7 +1176,11 @@ Snapshot parse(const Plan& plan, const std::vector<Response>& rs, int64_t now) {
   };
   switch (plan.pid) {
     case PID::Claude: parseClaude(s, d0.root()); break;
-    case PID::Codex: parseCodex(s, d0.root()); break;
+    case PID::Codex: {
+      json::Doc d1(rs.size() > 1 ? std::string_view(rs[1].body) : std::string_view());
+      parseCodex(s, d0.root(), second(d1));
+      break;
+    }
     case PID::DeepSeek: parseDeepSeek(s, d0.root()); break;
     case PID::Muse: parseMuse(s, d0.root(), rs, now); break;
     case PID::OpenRouter: {
@@ -1018,11 +1189,7 @@ Snapshot parse(const Plan& plan, const std::vector<Response>& rs, int64_t now) {
       if (rs.size() > 1 && rs[1].status != 200) s.notes.push_back("Balance unavailable for this key (needs account access).");
       break;
     }
-    case PID::Grok: {
-      json::Doc d1(rs.size() > 1 ? std::string_view(rs[1].body) : std::string_view());
-      parseGrok(s, d0.root(), second(d1));
-      break;
-    }
+    case PID::Cursor: parseCursor(s, d0.root()); break;
     default: break;
   }
   return s;

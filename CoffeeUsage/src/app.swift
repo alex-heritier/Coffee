@@ -5,7 +5,7 @@ import Darwin
 import ServiceManagement
 
 let kOverview = -1
-// Display Antigravity before Grok while preserving persisted provider indices.
+// Display Antigravity before Cursor while preserving persisted provider indices.
 let providerOrder = [0, 1, 2, 6, 3, 4, 5]
 let kW: CGFloat = 280
 let kPad: CGFloat = 14
@@ -151,7 +151,7 @@ final class Transport {
 
   func perform(_ plan: PlanBox, completion: @escaping ([UReply]) -> Void) {
     if plan.usesAgy {
-      DispatchQueue.global(qos: .utility).async { completion([self.fetchAntigravity()]) }
+      DispatchQueue.global(qos: .utility).async { completion(self.fetchAntigravity()) }
       return
     }
     performBatch(plan.requests) { [weak self] first in
@@ -191,22 +191,11 @@ final class Transport {
     group.notify(queue: DispatchQueue.global(qos: .utility)) { completion(out) }
   }
 
-  private func fetchAntigravity() -> UReply {
-    let home = FileManager.default.homeDirectoryForCurrentUser.path
-    let path = ProcessInfo.processInfo.environment["PATH"] ?? ""
-    let dirs = path.split(separator: ":").map(String.init) + [
-      home + "/.local/bin", "/opt/homebrew/bin", "/usr/local/bin",
-    ]
-    guard let executable = dirs.filter({ $0.hasPrefix("/") }).map({ $0 + "/agy" })
-      .first(where: { FileManager.default.isExecutableFile(atPath: $0) })
-    else {
-      return UReply(err: "Antigravity CLI not found. Install and sign in to `agy`.")
-    }
-
+  private func runAgy(executable: String, command: String) -> UReply {
     let process = Process()
     let output = Pipe()
     process.executableURL = URL(fileURLWithPath: executable)
-    process.arguments = ["-p", "/usage", "--output-format", "json"]
+    process.arguments = ["-p", command, "--output-format", "json"]
     process.standardInput = FileHandle.nullDevice
     process.standardOutput = output
     process.standardError = FileHandle.nullDevice
@@ -222,9 +211,40 @@ final class Transport {
     process.waitUntilExit()
     timeout.cancel()
     guard process.terminationReason == .exit, process.terminationStatus == 0 else {
-      return UReply(err: "agy could not fetch usage. Run `agy` to check your login.")
+      return UReply(err: "agy could not fetch \(command). Run `agy` to check your login.")
     }
     return UReply(status: 200, body: data)
+  }
+
+  // Usage first, credits second; the two agy calls run concurrently since
+  // each refreshes over the network. A failed credits call is ignored by
+  // the parser, so older agy versions without `/credits` still show quotas.
+  private func fetchAntigravity() -> [UReply] {
+    let home = FileManager.default.homeDirectoryForCurrentUser.path
+    let path = ProcessInfo.processInfo.environment["PATH"] ?? ""
+    let dirs = path.split(separator: ":").map(String.init) + [
+      home + "/.local/bin", "/opt/homebrew/bin", "/usr/local/bin",
+    ]
+    guard let executable = dirs.filter({ $0.hasPrefix("/") }).map({ $0 + "/agy" })
+      .first(where: { FileManager.default.isExecutableFile(atPath: $0) })
+    else {
+      return [UReply(err: "Antigravity CLI not found. Install and sign in to `agy`.")]
+    }
+    var replies = Array(repeating: UReply(), count: 2)
+    let lock = NSLock()
+    let group = DispatchGroup()
+    for (i, command) in ["/usage", "/credits"].enumerated() {
+      group.enter()
+      DispatchQueue.global(qos: .utility).async { [executable] in
+        let reply = self.runAgy(executable: executable, command: command)
+        lock.lock()
+        replies[i] = reply
+        lock.unlock()
+        group.leave()
+      }
+    }
+    group.wait()
+    return replies
   }
 }
 
@@ -315,7 +335,7 @@ func drawSymbol(_ name: String, _ pt: CGFloat, _ color: NSColor, _ center: NSPoi
 // Real provider marks from Assets/*.svg (see Assets/README.md). Tab buttons
 // use template copies tinted via contentTintColor; CoreGraphics rows use
 // color-baked copies since direct drawing takes no tint.
-let brandAssetNames = ["codex", "claude", "deepseek", "grok", "muse", "openrouter", "antigravity"]
+let brandAssetNames = ["codex", "claude", "deepseek", "cursor", "muse", "openrouter", "antigravity"]
 var brandRawCache: [Int: NSImage] = [:]
 var brandTemplateCache: [Int: NSImage] = [:]
 var brandRowCache: [Int: (normal: NSImage, white: NSImage)] = [:]
@@ -643,7 +663,7 @@ class UBView: NSView {
         }
         y += h + 8
       }
-      if s.windows.isEmpty && !s.barText.isEmpty {
+      if s.windows.isEmpty && !s.barText.isEmpty && s.notes.isEmpty {
         if draw {
           ("Balance" as NSString).draw(at: NSPoint(x: kPad, y: y), withAttributes: attrs(fb13, lab))
           drawRight(s.barText, attrs(numbers, lab), kPad + cw, y - 1)
@@ -673,7 +693,18 @@ class UBView: NSView {
         }
         y += 8
       }
-      if s.windows.isEmpty && s.barText.isEmpty && s.error.isEmpty {
+      for note in s.notes {
+        let na = attrs(f12, sec)
+        let h = textH(note, na, cw)
+        if draw {
+          (note as NSString).draw(
+            with: NSRect(x: kPad, y: y, width: cw, height: h), options: .usesLineFragmentOrigin,
+            attributes: na)
+        }
+        y += h + 4
+      }
+      if !s.notes.isEmpty { y += 4 }
+      if s.windows.isEmpty && s.barText.isEmpty && s.notes.isEmpty && s.error.isEmpty {
         if draw {
           ("Loading…" as NSString).draw(at: NSPoint(x: kPad, y: y), withAttributes: attrs(f12, sec))
         }
@@ -728,6 +759,8 @@ class UBView: NSView {
       for p in providerOrder {
         let s = a.snaps[p]
         let expanded = expandedProvider == p
+        let rem = snapRemaining(s)
+        let sub = rem >= 0 ? "" : (s.hasData ? (s.notes.first ?? "") : s.error)
         let summary = NSRect(x: kPad - 6, y: y - 5, width: cw + 12, height: 40)
         hits.append(Hit(r: summary, k: .row, v: p))
         if draw {
@@ -747,7 +780,6 @@ class UBView: NSView {
           (provName(p) as NSString).draw(
             at: NSPoint(x: kPad + 22, y: y), withAttributes: attrs(fb13, fg))
           let bt = snapBarText(s)
-          let rem = snapRemaining(s)
           var right = rem >= 0 ? "\(bt) left" : bt
           if !s.ok && !s.hasData { right = a.inflight[p] ? "Updating…" : "Unavailable" }
           drawRight(right, attrs(numbers, fg), kPad + cw - 16, y)
@@ -757,8 +789,12 @@ class UBView: NSView {
           if rem >= 0 {
             drawBar(NSRect(x: kPad + 22, y: y + 22, width: cw - 22, height: 6), rem, provRGB(p),
               highlighted: hi)
+          } else if sub.isEmpty {
+            // No bar and no subline yet: draw the empty bar track in the
+            // same position so every row keeps identical size and spacing.
+            drawBar(NSRect(x: kPad + 22, y: y + 22, width: cw - 22, height: 6), 0, provRGB(p),
+              highlighted: hi)
           } else {
-            let sub = s.hasData ? (s.notes.first ?? "") : s.error
             var subA = attrs(f11, fg2)
             let style = NSMutableParagraphStyle()
             style.lineBreakMode = .byTruncatingTail
@@ -1192,7 +1228,15 @@ struct CoffeeUsageMain {
         a.snaps[3].error = "Could not refresh usage. Showing the last available data."
         a.snaps[5].windows = []
         a.snaps[5].barText = "$12.30"
-        a.snaps[5].notes = ["Credit balance available for API requests."]
+        a.snaps[5].notes = ["Balance: $12.30 (of $150.07 purchased)"]
+        a.snaps[0].notes = ["Credits: 1089", "Stored resets: 2 · next expires in 5h 12m"]
+        a.snaps[6].notes = ["AI credits: 2386"]
+        a.snaps[3].windows = [
+          Win(label: "Monthly", usedPct: 3, resetAt: now + 2592000, durationSec: 2678400),
+          Win(label: "Auto", usedPct: 0, resetAt: now + 2592000, durationSec: 2678400, inBar: false),
+          Win(label: "API", usedPct: 73, resetAt: now + 2592000, durationSec: 2678400, inBar: false),
+        ]
+        a.snaps[3].notes = ["On-demand: $0.00 of $10.00"]
         for tab in kOverview..<a.snaps.count {
           for appName: NSAppearance.Name in [.aqua, .darkAqua] {
             a.selected = tab
