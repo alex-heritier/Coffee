@@ -8,7 +8,7 @@ final class CoffeeApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let stopItem = NSMenuItem(title: "Stop", action: #selector(stop), keyEquivalent: "")
     private var process: Process?
     private var endDate: Date?
-    private var timer: Timer?
+    private var countdownTimer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -38,13 +38,18 @@ final class CoffeeApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(quitItem)
         statusItem.menu = menu
         updateStatus()
-
-        timer = Timer.scheduledTimer(timeInterval: 1, target: self, selector: #selector(updateStatus), userInfo: nil, repeats: true)
-        RunLoop.main.add(timer!, forMode: .common)
     }
 
     func menuWillOpen(_ menu: NSMenu) {
         updateStatus()
+        let timer = Timer(timeInterval: 1, target: self, selector: #selector(updateStatus), userInfo: nil, repeats: true)
+        RunLoop.main.add(timer, forMode: .common)
+        countdownTimer = timer
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        countdownTimer?.invalidate()
+        countdownTimer = nil
     }
 
     @objc private func startPreset(_ sender: NSMenuItem) {
@@ -77,6 +82,12 @@ final class CoffeeApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         nextProcess.executableURL = URL(fileURLWithPath: "/usr/bin/caffeinate")
         // Watching Coffee's PID also releases assertions if Coffee exits unexpectedly.
         nextProcess.arguments = ["-dimsu", "-t", String(minutes * 60), "-w", String(ProcessInfo.processInfo.processIdentifier)]
+        nextProcess.terminationHandler = { [weak self] finished in
+            Task { @MainActor in
+                guard let self, self.process === finished else { return }
+                self.stop()
+            }
+        }
         do {
             try nextProcess.run()
             stop()
@@ -98,10 +109,6 @@ final class CoffeeApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func updateStatus() {
-        if let endDate, endDate <= Date() {
-            stop()
-            return
-        }
         if let process, !process.isRunning {
             self.process = nil
             endDate = nil
@@ -139,7 +146,7 @@ final class CoffeeApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        timer?.invalidate()
+        countdownTimer?.invalidate()
         stop()
     }
 }
