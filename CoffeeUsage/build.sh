@@ -28,5 +28,11 @@ strip -x "$app/Contents/MacOS/CoffeeUsage"
 cp Info.plist "$app/Contents/Info.plist"
 cp Assets/*.svg "$app/Contents/Resources/"
 cp Assets/CoffeeUsage.icns "$app/Contents/Resources/"
+if [ -z "${CODESIGN_ID:-}" ]; then
+  # A stable signing identity lets macOS remember Keychain "Always Allow"
+  # grants across rebuilds; fall back to ad-hoc when none is installed.
+  CODESIGN_ID=$(security find-identity -v -p codesigning 2>/dev/null \
+    | sed -n 's/.*"\(.*\)"/\1/p' | head -1)
+fi
 codesign --force --sign "${CODESIGN_ID:--}" --identifier local.usagebar "$app"
 printf 'Built %s/%s\n' "$PWD" "$app"
