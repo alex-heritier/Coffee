@@ -419,11 +419,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     case "state":
       break
     case "play":
-      if player == nil {
-        if cp_playlist_count() > 0 { loadCurrent(autoplay: true) }
-      } else {
-        play()
-      }
+      play()
     case "pause":
       player?.pause()
       playButton.image = symbol("play.fill")

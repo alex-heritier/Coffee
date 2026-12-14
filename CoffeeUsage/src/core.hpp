@@ -85,7 +85,6 @@ std::string fmtDuration(int64_t secs);           // "13h 28m", "2d 4h", "5m"
 std::string fmtMoney(double v);                  // "$12.30"
 std::string paceLine(PID p, const Snapshot& s, const Window& w, int64_t now);
 
-int64_t parseISO8601(const std::string& s);      // 0 on failure
 int64_t nowSec();
 
 }  // namespace ub

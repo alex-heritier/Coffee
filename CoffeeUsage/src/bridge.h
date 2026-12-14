@@ -32,8 +32,6 @@ const char* ub_plan_req_header_key(const UBPlan* plan, int i, int h);
 const char* ub_plan_req_header_value(const UBPlan* plan, int i, int h);
 const char* ub_plan_error(const UBPlan* plan);
 int ub_plan_auth_problem(const UBPlan* plan);
-const char* ub_plan_seed_email(const UBPlan* plan);
-const char* ub_plan_seed_plan(const UBPlan* plan);
 
 // One HTTP response. Body/err point to caller-owned bytes valid during ub_parse_plan.
 typedef struct {

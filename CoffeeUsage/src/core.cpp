@@ -95,7 +95,7 @@ static std::string jwtPayload(const std::string& tok) {
   return b64urlDecode(std::string_view(tok).substr(a + 1, b - a - 1));
 }
 
-int64_t parseISO8601(const std::string& s) {
+static int64_t parseISO8601(const std::string& s) {
   int Y, M, D, h = 0, m = 0, sec = 0;
   if (sscanf(s.c_str(), "%d-%d-%dT%d:%d:%d", &Y, &M, &D, &h, &m, &sec) < 3) return 0;
   struct tm t {};

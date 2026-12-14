@@ -66,8 +66,6 @@ const char* ub_plan_req_header_value(const UBPlan* plan, int i, int h) {
 }
 const char* ub_plan_error(const UBPlan* plan) { return planOf(plan).error.c_str(); }
 int ub_plan_auth_problem(const UBPlan* plan) { return planOf(plan).authProblem ? 1 : 0; }
-const char* ub_plan_seed_email(const UBPlan* plan) { return planOf(plan).seed.email.c_str(); }
-const char* ub_plan_seed_plan(const UBPlan* plan) { return planOf(plan).seed.plan.c_str(); }
 
 UBSnapshot* ub_parse_plan(const UBPlan* plan, const UBResponse* rs, int n, int64_t now) {
   return reinterpret_cast<UBSnapshot*>(new ub::Snapshot(ub::parse(planOf(plan), responsesOf(rs, n), now)));
