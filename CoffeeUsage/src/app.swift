@@ -44,6 +44,7 @@ struct Snap {
   var ok = false
   var hasData = false
   var error = ""
+  var warning = ""
   var email = ""
   var plan = ""
   var windows: [Win] = []
@@ -58,6 +59,7 @@ func readSnap(_ p: UnsafeMutablePointer<UBSnapshot>?) -> Snap {
   s.ok = ub_snapshot_ok(p) != 0
   s.hasData = ub_snapshot_has_data(p) != 0
   s.error = borrowStr(ub_snapshot_error(p))
+  s.warning = borrowStr(ub_snapshot_warning(p))
   s.email = borrowStr(ub_snapshot_email(p))
   s.plan = borrowStr(ub_snapshot_plan(p))
   s.barText = borrowStr(ub_snapshot_bar_text(p))
@@ -653,11 +655,11 @@ class UBView: NSView {
 
     func providerDetails(_ p: Int) {
       let s = a.snaps[p]
-      if !s.error.isEmpty {
+      for msg in [s.error, s.warning] where !msg.isEmpty {
         let ea = attrs(f12, .systemOrange)
-        let h = textH(s.error, ea, cw)
+        let h = textH(msg, ea, cw)
         if draw {
-          (s.error as NSString).draw(
+          (msg as NSString).draw(
             with: NSRect(x: kPad, y: y, width: cw, height: h), options: .usesLineFragmentOrigin,
             attributes: ea)
         }
@@ -704,7 +706,9 @@ class UBView: NSView {
         y += h + 4
       }
       if !s.notes.isEmpty { y += 4 }
-      if s.windows.isEmpty && s.barText.isEmpty && s.notes.isEmpty && s.error.isEmpty {
+      if s.windows.isEmpty && s.barText.isEmpty && s.notes.isEmpty && s.error.isEmpty
+        && s.warning.isEmpty
+      {
         if draw {
           ("Loading…" as NSString).draw(at: NSPoint(x: kPad, y: y), withAttributes: attrs(f12, sec))
         }
@@ -1170,6 +1174,7 @@ func dumpAll(interactive: Bool) -> Int32 {
     print("== \(provName(i))  [bar: \(snapBarText(s))]")
     if !s.email.isEmpty || !s.plan.isEmpty { print("   account: \(s.email)  plan: \(s.plan)") }
     if !s.error.isEmpty { print("   error: \(s.error)") }
+    if !s.warning.isEmpty { print("   warning: \(s.warning)") }
     for (wi, w) in s.windows.enumerated() {
       let resets =
         w.resetAt > 0 ? ownedStr(ub_fmt_duration_copy(w.resetAt - now)) as NSString : "?" as NSString

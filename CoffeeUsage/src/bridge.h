@@ -53,6 +53,7 @@ void ub_snapshot_free(UBSnapshot* s);
 int ub_snapshot_ok(const UBSnapshot* s);
 int ub_snapshot_has_data(const UBSnapshot* s);
 const char* ub_snapshot_error(const UBSnapshot* s);
+const char* ub_snapshot_warning(const UBSnapshot* s);
 const char* ub_snapshot_email(const UBSnapshot* s);
 const char* ub_snapshot_plan(const UBSnapshot* s);
 const char* ub_snapshot_bar_text(const UBSnapshot* s);

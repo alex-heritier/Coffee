@@ -171,9 +171,14 @@ std::string fmtDuration(int64_t s) {
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+static std::mutex gKeychainMu;
 // Reads a generic password. status out: errSecSuccess, errSecItemNotFound,
 // errSecInteractionNotAllowed (would prompt), errSecUserCanceled / errSecAuthFailed.
 static std::string keychainRead(const char* service, const char* account, bool allowUI, OSStatus* status) {
+  std::lock_guard<std::mutex> lock(gKeychainMu);
+  // kSecUseAuthenticationUI alone does not suppress the legacy ACL password
+  // prompt for login-keychain items read from a differently signed app.
+  if (!allowUI) SecKeychainSetUserInteractionAllowed(false);
   CFMutableDictionaryRef q = CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks,
                                                        &kCFTypeDictionaryValueCallBacks);
   CFStringRef svc = CFStringCreateWithCString(nullptr, service, kCFStringEncodingUTF8);
@@ -189,6 +194,7 @@ static std::string keychainRead(const char* service, const char* account, bool a
   if (!allowUI) CFDictionarySetValue(q, kSecUseAuthenticationUI, kSecUseAuthenticationUIFail);
   CFTypeRef res = nullptr;
   OSStatus st = SecItemCopyMatching(q, &res);
+  if (!allowUI) SecKeychainSetUserInteractionAllowed(true);
   if (status) *status = st;
   std::string out;
   if (st == errSecSuccess && res && CFGetTypeID(res) == CFDataGetTypeID()) {
@@ -705,12 +711,13 @@ static Plan planMuse(bool interactive) {
         tok = k.root()["access_token"].str();
         if (tok.empty() && kc.rfind("dca:", 0) == 0) tok = kc;  // raw token form
         gMuseToken = tok;
-      } else if (st == errSecInteractionNotAllowed) {
+      } else if (st != errSecItemNotFound) {
+        if (interactive && (st == errSecUserCanceled || st == errSecAuthFailed)) {
+          gMuseKeychainDeniedUntil = now + 6 * 3600;
+        }
         p.error = "Keychain access needed — open the menu and click Refresh, then choose “Always Allow”.";
         p.authProblem = true;
         return p;
-      } else if (st == errSecUserCanceled || st == errSecAuthFailed) {
-        gMuseKeychainDeniedUntil = now + 6 * 3600;
       }
     }
     if (tok.rfind("dca:", 0) != 0) {
@@ -1150,8 +1157,8 @@ static void parseMuse(Snapshot& s, const json::V& r, const std::vector<Response>
   w.usedPct = 0;
   w.durationSec = 5 * 3600;
   s.windows.push_back(w);
-  if (s.notes.empty()) {
-    s.notes.push_back("5h window idle — weekly quota needs a dev.meta.ai browser session in Chrome.");
+  if (s.warning.empty()) {
+    s.warning = "5h window idle. Weekly quota unavailable. Check your dev.meta.ai session in Chrome.";
   }
 }
 

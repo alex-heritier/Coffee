@@ -74,6 +74,7 @@ void ub_snapshot_free(UBSnapshot* s) { delete reinterpret_cast<ub::Snapshot*>(s)
 int ub_snapshot_ok(const UBSnapshot* s) { return snapOf(s).ok ? 1 : 0; }
 int ub_snapshot_has_data(const UBSnapshot* s) { return snapOf(s).hasData ? 1 : 0; }
 const char* ub_snapshot_error(const UBSnapshot* s) { return snapOf(s).error.c_str(); }
+const char* ub_snapshot_warning(const UBSnapshot* s) { return snapOf(s).warning.c_str(); }
 const char* ub_snapshot_email(const UBSnapshot* s) { return snapOf(s).email.c_str(); }
 const char* ub_snapshot_plan(const UBSnapshot* s) { return snapOf(s).plan.c_str(); }
 const char* ub_snapshot_bar_text(const UBSnapshot* s) { return snapOf(s).barText.c_str(); }

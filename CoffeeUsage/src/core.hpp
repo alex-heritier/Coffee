@@ -34,6 +34,7 @@ struct Snapshot {
   bool ok = false;
   bool hasData = false;      // at least one successful fetch happened
   std::string error;         // shown when !ok
+  std::string warning;       // non-fatal problem worth showing even when ok
   std::string email, plan;
   std::vector<Window> windows;
   std::vector<std::string> notes;  // extra detail lines
