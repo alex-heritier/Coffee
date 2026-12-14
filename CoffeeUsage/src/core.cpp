@@ -740,8 +740,10 @@ static Plan planMuse(bool interactive) {
   // browser session has the same subscription's 5h and weekly blocks.
   bool needsUI = false;
   std::string cookies = browserCookieHeader("dev.meta.ai", interactive, &needsUI);
-  if (needsUI) {
-    p.seed.notes.push_back("Allow Chrome cookie access in Keychain to show the weekly block.");
+  bool billingNeedsUI = false;
+  std::string billingCookies = browserCookieHeader("billing.dev.meta.ai", interactive, &billingNeedsUI);
+  if (needsUI || billingNeedsUI) {
+    p.seed.warning = "Allow Chrome cookie access in Keychain to show the weekly block.";
   }
   if (!cookies.empty()) {
     Request teams;
@@ -749,17 +751,23 @@ static Plan planMuse(bool interactive) {
     teams.headers.push_back({"Cookie", cookies});
     teams.headers.push_back({"Accept", "application/json"});
     p.reqs.push_back(teams);
-    p.nextRequests = [cookies](const std::vector<Response>& rs) {
+    p.nextRequests = [cookies, billingCookies](const std::vector<Response>& rs) {
       std::vector<Request> out;
       if (rs.size() < 2 || rs[1].status != 200) return out;
+      bool subsActive = false;
+      if (rs[0].status == 200) {
+        json::Doc k(rs[0].body);
+        subsActive = k.root()["is_subs_active"].boolean();
+      }
       json::Doc d(rs[1].body);
       int n = 0;
       for (auto team : d.root()["teams"]) {
         if (n++ >= 10) break;
         std::string id = team["team_id"].str();
-        if (id.empty() && team["team_id"].isNum()) {
+        double teamID = 0;
+        if (id.empty() && finiteNum(team["team_id"], teamID) && teamID >= 0) {
           char b[32];
-          snprintf(b, sizeof b, "%.0f", team["team_id"].num());
+          snprintf(b, sizeof b, "%.0f", teamID);
           id = b;
         }
         if (id.empty()) continue;
@@ -768,6 +776,24 @@ static Plan planMuse(bool interactive) {
         q.headers.push_back({"Cookie", cookies});
         q.headers.push_back({"Accept", "application/json"});
         out.push_back(std::move(q));
+        // Pay-as-you-go accounts have no quota; the billing page's
+        // server-rendered HTML carries the outstanding balance instead.
+        if (!subsActive && !billingCookies.empty()) {
+          Request b;
+          b.url = "https://billing.dev.meta.ai/payment_settings/?team_id=" + id +
+                  "&parent_origin=https%3A%2F%2Fdev.meta.ai";
+          b.headers.push_back({"Cookie", billingCookies});
+          b.headers.push_back({"Accept", "text/html,application/xhtml+xml,*/*;q=0.8"});
+          b.headers.push_back({"User-Agent",
+                               "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+                               "(KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"});
+          // Meta's edge rejects the billing page without navigation fetch metadata.
+          b.headers.push_back({"Sec-Fetch-Dest", "document"});
+          b.headers.push_back({"Sec-Fetch-Mode", "navigate"});
+          b.headers.push_back({"Sec-Fetch-Site", "none"});
+          b.headers.push_back({"Sec-Fetch-User", "?1"});
+          out.push_back(std::move(b));
+        }
       }
       return out;
     };
@@ -1134,16 +1160,67 @@ static bool museWebQuota(Snapshot& s, const json::V& q, int64_t now) {
   return true;
 }
 
+static bool museBillingBalance(const std::string& html, double* dollars) {
+  const std::string key = "\"account_balance\":";
+  size_t pos = html.find(key);
+  if (pos == std::string::npos) return false;
+  size_t start = pos + key.size();
+  while (start < html.size() && isspace((unsigned char)html[start])) ++start;
+  if (start >= html.size() || html[start] != '{') return false;
+  int depth = 0;
+  bool inStr = false, esc = false;
+  size_t end = std::string::npos;
+  for (size_t i = start; i < html.size(); ++i) {
+    char c = html[i];
+    if (inStr) {
+      if (esc) esc = false;
+      else if (c == '\\') esc = true;
+      else if (c == '"') inStr = false;
+    } else if (c == '"') {
+      inStr = true;
+    } else if (c == '{') {
+      ++depth;
+    } else if (c == '}' && --depth == 0) {
+      end = i;
+      break;
+    }
+  }
+  if (end == std::string::npos) return false;
+  json::Doc d(std::string_view(html).substr(start, end - start + 1));
+  if (!d.ok()) return false;
+  double cents = 0;
+  if (!finiteNum(d.root()["amount_with_offset"], cents) || cents < 0) return false;
+  *dollars = cents / 100.0;
+  return true;
+}
+
 static void parseMuse(Snapshot& s, const json::V& r, const std::vector<Response>& rs, int64_t now) {
   if (r["require_payment"].boolean()) { s.ok = false; s.error = "Muse needs a payment method — finish billing at dev.meta.ai"; return; }
   std::string tier = r["subs_tier_name"].str();
   if (!tier.empty()) s.plan = tier;
-  if (!r["is_subs_active"].boolean()) { s.notes.push_back("No active Muse Code subscription (pay-as-you-go)."); return; }
+  if (!r["is_subs_active"].boolean()) {
+    s.notes.push_back("No active Muse Code subscription (pay-as-you-go).");
+    bool hasBalance = false;
+    for (size_t i = 2; i < rs.size(); ++i) {
+      if (rs[i].status != 200) continue;
+      double bal = 0;
+      if (!museBillingBalance(rs[i].body, &bal)) continue;
+      s.barText = fmtMoney(bal);
+      s.notes.insert(s.notes.begin(), "Outstanding balance: " + fmtMoney(bal));
+      hasBalance = true;
+      break;
+    }
+    if (!hasBalance) {
+      s.notes.push_back("Open dev.meta.ai/billing in Chrome to show your balance.");
+    }
+    return;
+  }
   json::V u = r["subs_usage"];
   if (u.isObj()) {
     json::V win = u["window"], wk = u["weekly"];
-    int64_t mins = (int64_t)win["window_duration_mins"].num(300);
-    addWindow(s, "5h", win, "used_percent", "resets_at", mins * 60, true);
+    double mins = 300;
+    if (!finiteNum(win["window_duration_mins"], mins) || mins <= 0) mins = 300;
+    addWindow(s, "5h", win, "used_percent", "resets_at", (int64_t)mins * 60, true);
     addWindow(s, "Weekly", wk, "used_percent", "resets_at", 7 * 86400, true);
     return;
   }
