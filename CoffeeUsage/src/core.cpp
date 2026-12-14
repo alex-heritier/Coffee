@@ -115,16 +115,26 @@ static int64_t parseISO8601(const std::string& s) {
   return v;
 }
 
+static bool finiteNum(json::V v, double& out) {
+  if (!(v.isNum() || v.isStr())) return false;
+  double x = v.num(NAN);
+  if (!std::isfinite(x)) return false;
+  out = x;
+  return true;
+}
+
 // Accepts unix seconds, unix ms, or ISO-8601 strings.
 static int64_t timeValue(json::V v) {
   if (v.isNum()) {
     double d = v.num();
+    if (!std::isfinite(d)) return 0;
     return (int64_t)(d > 1e12 ? d / 1000 : d);
   }
   if (v.isStr()) {
     std::string s = v.str();
     if (!s.empty() && isdigit((unsigned char)s[0]) && s.find('-') == std::string::npos) {
       double d = atof(s.c_str());
+      if (!std::isfinite(d)) return 0;
       return (int64_t)(d > 1e12 ? d / 1000 : d);
     }
     return parseISO8601(s);
@@ -381,7 +391,8 @@ static bool parseClaudeCred(const std::string& raw, ClaudeCred& c) {
   auto o = d.root()["claudeAiOauth"];
   if (!o.isObj()) return false;
   c.token = o["accessToken"].str();
-  c.expiresAt = (int64_t)(o["expiresAt"].num() / 1000);
+  double expMs = 0;
+  c.expiresAt = finiteNum(o["expiresAt"], expMs) ? (int64_t)(expMs / 1000) : 0;
   c.subType = o["subscriptionType"].str();
   c.tier = o["rateLimitTier"].str();
   return !c.token.empty();
@@ -487,7 +498,8 @@ static Plan planCodex() {
   if (!pt.empty()) p.seed.plan = titleCase(pt);
   std::string ap = jwtPayload(tok);
   json::Doc at(ap);
-  int64_t exp = (int64_t)at.root()["exp"].num();
+  double expVal = 0;
+  int64_t exp = finiteNum(at.root()["exp"], expVal) ? (int64_t)expVal : 0;
   if (exp && exp <= nowSec()) {
     p.error = "Codex login expired. Run `codex` once to refresh it.";
     p.authProblem = true;
@@ -506,8 +518,8 @@ static Plan planCodex() {
     std::vector<Request> out;
     if (rs.empty() || rs[0].status != 200) return out;
     json::Doc d(rs[0].body);
-    json::V rc = d.root()["rate_limit_reset_credits"]["available_count"];
-    if ((!(rc.isNum() || rc.isStr())) || rc.num(-1) <= 0) return out;
+    double available = 0;
+    if (!finiteNum(d.root()["rate_limit_reset_credits"]["available_count"], available) || available <= 0) return out;
     Request q;
     q.url = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits";
     auth(q, tok);
@@ -622,7 +634,9 @@ static bool cursorJwtUser(const std::string& tok, int64_t& exp, std::string& use
   std::string payload = jwtPayload(tok);
   if (payload.empty()) return false;
   json::Doc d(payload);
-  exp = (int64_t)d.root()["exp"].num();
+  double expVal = 0;
+  if (!finiteNum(d.root()["exp"], expVal)) return false;
+  exp = (int64_t)expVal;
   std::string sub = d.root()["sub"].str();
   size_t bar = sub.rfind('|');
   userId = bar == std::string::npos ? sub : sub.substr(bar + 1);
@@ -772,6 +786,19 @@ Plan buildPlan(PID pid, bool interactive) {
 
 // ---------------------------------------------------------------- parsers
 
+static std::string bodySnippet(const std::string& body) {
+  std::string out;
+  bool pendingSpace = false;
+  for (unsigned char c : body) {
+    if (out.size() >= 200) break;
+    if (c == '\n' || c == '\r' || c == '\t' || c == ' ') { pendingSpace = !out.empty(); continue; }
+    if (c < 0x20) continue;
+    if (pendingSpace) { out += ' '; pendingSpace = false; }
+    out += (char)c;
+  }
+  return out;
+}
+
 static std::string httpError(const Response& r, PID pid) {
   if (r.status == 0) return "Network error" + (r.netError.empty() ? std::string() : ": " + r.netError);
   if (r.status == 401 || r.status == 403) {
@@ -784,17 +811,18 @@ static std::string httpError(const Response& r, PID pid) {
     }
   }
   if (r.status == 429) return "Rate limited (HTTP 429). Will retry later.";
-  return "HTTP " + std::to_string(r.status);
+  std::string snippet = bodySnippet(r.body);
+  return "HTTP " + std::to_string(r.status) + (snippet.empty() ? std::string() : ": " + snippet);
 }
 
 static void addWindow(Snapshot& s, std::string label, json::V w, const char* pctKey, const char* resetKey,
                       int64_t dur, bool inBar) {
   if (!w.isObj()) return;
-  json::V pv = w[pctKey];
-  if (!pv.isNum() && !pv.isStr()) return;
+  double pct = 0;
+  if (!finiteNum(w[pctKey], pct)) return;
   Window x;
   x.label = std::move(label);
-  x.usedPct = std::clamp(pv.num(), 0.0, 100.0);
+  x.usedPct = std::clamp(pct, 0.0, 100.0);
   x.resetAt = timeValue(w[resetKey]);
   x.durationSec = dur;
   x.inBar = inBar;
@@ -819,9 +847,13 @@ static void parseClaude(Snapshot& s, const json::V& r) {
   addWindow(s, "Sonnet weekly", r["seven_day_sonnet"], "utilization", "resets_at", 7 * 86400, false);
   json::V ex = r["extra_usage"];
   if (ex.isObj() && ex["is_enabled"].boolean()) {
-    double used = ex["used_credits"].num() / 100.0, lim = ex["monthly_limit"].num() / 100.0;
-    s.notes.push_back("Extra usage: " + fmtMoney(used) + (lim > 0 ? " / " + fmtMoney(lim) : std::string()) +
-                      " this month");
+    double used = 0, lim = 0;
+    if (finiteNum(ex["used_credits"], used) && finiteNum(ex["monthly_limit"], lim)) {
+      used /= 100.0;
+      lim /= 100.0;
+      s.notes.push_back("Extra usage: " + fmtMoney(used) + (lim > 0 ? " / " + fmtMoney(lim) : std::string()) +
+                        " this month");
+    }
   }
   if (s.windows.empty()) s.notes.push_back("No plan limits reported for this account.");
 }
@@ -834,12 +866,16 @@ static void parseCodex(Snapshot& s, const json::V& r, const json::V& resetCredit
   for (const char* k : {"primary_window", "secondary_window"}) {
     json::V w = rl[k];
     if (!w.isObj()) continue;
+    double used = 0, duration = 0;
+    if (!finiteNum(w["used_percent"], used)) continue;
+    if (!finiteNum(w["limit_window_seconds"], duration) || duration < 0) duration = 0;
     Window x;
-    x.durationSec = (int64_t)w["limit_window_seconds"].num();
+    x.durationSec = (int64_t)duration;
     x.label = windowLabel(x.durationSec);
-    x.usedPct = std::clamp(w["used_percent"].num(), 0.0, 100.0);
+    x.usedPct = std::clamp(used, 0.0, 100.0);
     x.resetAt = timeValue(w["reset_at"]);
-    if (!x.resetAt && w["reset_after_seconds"].isNum()) x.resetAt = now + (int64_t)w["reset_after_seconds"].num();
+    double after = 0;
+    if (!x.resetAt && finiteNum(w["reset_after_seconds"], after) && after > 0) x.resetAt = now + (int64_t)after;
     s.windows.push_back(std::move(x));
   }
   std::stable_partition(s.windows.begin(), s.windows.end(), [](const Window& w) {
@@ -849,9 +885,12 @@ static void parseCodex(Snapshot& s, const json::V& r, const json::V& resetCredit
   if (cr.isObj() && cr["has_credits"].boolean()) {
     if (cr["unlimited"].boolean()) s.notes.push_back("Credits: unlimited");
     else {
-      char b[64];
-      snprintf(b, sizeof b, "Credits: %.0f", cr["balance"].num());
-      s.notes.push_back(b);
+      double balance = 0;
+      if (finiteNum(cr["balance"], balance)) {
+        char b[64];
+        snprintf(b, sizeof b, "Credits: %.0f", balance);
+        s.notes.push_back(b);
+      }
     }
   }
   // Stored resets: count from the usage summary; next expiry from the
@@ -859,8 +898,8 @@ static void parseCodex(Snapshot& s, const json::V& r, const json::V& resetCredit
   int64_t count = -1;
   json::V rc = r["rate_limit_reset_credits"];
   if (rc.isObj()) {
-    json::V c = rc["available_count"];
-    if (c.isNum() || c.isStr()) count = (int64_t)c.num(-1);
+    double c = -1;
+    if (finiteNum(rc["available_count"], c) && c >= 0) count = (int64_t)c;
   }
   int64_t usable = 0, nextExpiry = 0;
   if (resetCredits.isObj()) {
@@ -872,8 +911,8 @@ static void parseCodex(Snapshot& s, const json::V& r, const json::V& resetCredit
       if (exp && (!nextExpiry || exp < nextExpiry)) nextExpiry = exp;
     }
     if (count < 0) {
-      json::V c = resetCredits["available_count"];
-      if (c.isNum() || c.isStr()) count = (int64_t)c.num(-1);
+      double c = -1;
+      if (finiteNum(resetCredits["available_count"], c) && c >= 0) count = (int64_t)c;
       if (count < 0) count = usable;
     }
   }
@@ -894,10 +933,14 @@ static void parseDeepSeek(Snapshot& s, const json::V& r) {
     if (!pick.ok()) pick = b;
     if (b["currency"].str() == "USD") { pick = b; break; }
   }
-  if (!pick.ok()) { s.ok = false; s.error = "Unexpected balance response"; return; }
+  double total = 0, paid = 0, granted = 0;
+  if (!pick.ok() || !finiteNum(pick["total_balance"], total) || !finiteNum(pick["topped_up_balance"], paid) ||
+      !finiteNum(pick["granted_balance"], granted)) {
+    s.ok = false;
+    s.error = "Unexpected balance response";
+    return;
+  }
   std::string cur = pick["currency"].str();
-  double total = pick["total_balance"].num(), paid = pick["topped_up_balance"].num(),
-         granted = pick["granted_balance"].num();
   auto money = [&](double v) {
     if (cur == "USD") return fmtMoney(v);
     char b[48];
@@ -913,56 +956,74 @@ static void parseDeepSeek(Snapshot& s, const json::V& r) {
 static void parseOpenRouter(Snapshot& s, const json::V& key, const json::V& credits) {
   json::V k = key["data"];
   if (k.isObj()) {
-    double lim = k["limit"].num(-1);
-    if (lim > 0) {
-      double rem = k["limit_remaining"].num(-1);
-      double used = rem >= 0 ? lim - rem : k["usage"].num();
-      Window w;
-      std::string rs = k["limit_reset"].str();
-      w.label = "Key limit" + (rs.empty() ? std::string() : " (" + rs + ")");
-      w.usedPct = std::clamp(used / lim * 100.0, 0.0, 100.0);
-      // OpenRouter resets key limits at UTC boundaries (weekly = Monday 00:00 UTC).
-      time_t now = (time_t)nowSec();
-      struct tm t {};
-      gmtime_r(&now, &t);
-      t.tm_hour = t.tm_min = t.tm_sec = 0;
-      int64_t midnight = (int64_t)timegm(&t);
-      if (rs == "daily") { w.resetAt = midnight + 86400; w.durationSec = 86400; }
-      else if (rs == "weekly") {
-        int daysToMon = (8 - t.tm_wday) % 7;
-        w.resetAt = midnight + (int64_t)(daysToMon ? daysToMon : 7) * 86400;
-        w.durationSec = 7 * 86400;
-      } else if (rs == "monthly") {
-        struct tm m = t;
-        m.tm_mday = 1;
-        int64_t start = (int64_t)timegm(&m);
-        m.tm_mon += 1;
-        w.resetAt = (int64_t)timegm(&m);
-        w.durationSec = w.resetAt - start;
-      }
-      s.windows.push_back(w);
-      s.notes.push_back("Spending cap " + fmtMoney(lim) + ", " + fmtMoney(std::max(0.0, lim - used)) + " left");
+    bool keyValid = true;
+    for (const char* f : {"limit", "limit_remaining", "usage", "usage_daily", "usage_weekly", "usage_monthly"}) {
+      json::V v = k[f];
+      double tmp = 0;
+      if ((v.isNum() || v.isStr()) && !finiteNum(v, tmp)) keyValid = false;
     }
-    if (k["usage_daily"].isNum())
-      s.notes.push_back("Key spend: today " + fmtMoney(k["usage_daily"].num()) + " · week " +
-                        fmtMoney(k["usage_weekly"].num()) + " · month " + fmtMoney(k["usage_monthly"].num()));
-    std::string label = k["label"].str();
-    if (!label.empty() && label.rfind("sk-", 0) != 0) s.email = label;
+    if (!keyValid) {
+      s.notes.push_back("Key limit unavailable (unexpected response).");
+    } else {
+      double lim = -1;
+      if (finiteNum(k["limit"], lim) && lim > 0) {
+        double rem = -1, usage = 0;
+        bool hasRem = finiteNum(k["limit_remaining"], rem);
+        bool hasUsage = finiteNum(k["usage"], usage);
+        if ((hasRem && rem >= 0) || hasUsage) {
+          double used = (hasRem && rem >= 0) ? lim - rem : usage;
+          Window w;
+          std::string rs = k["limit_reset"].str();
+          w.label = "Key limit" + (rs.empty() ? std::string() : " (" + rs + ")");
+          w.usedPct = std::clamp(used / lim * 100.0, 0.0, 100.0);
+          // OpenRouter resets key limits at UTC boundaries (weekly = Monday 00:00 UTC).
+          time_t now = (time_t)nowSec();
+          struct tm t {};
+          gmtime_r(&now, &t);
+          t.tm_hour = t.tm_min = t.tm_sec = 0;
+          int64_t midnight = (int64_t)timegm(&t);
+          if (rs == "daily") { w.resetAt = midnight + 86400; w.durationSec = 86400; }
+          else if (rs == "weekly") {
+            int daysToMon = (8 - t.tm_wday) % 7;
+            w.resetAt = midnight + (int64_t)(daysToMon ? daysToMon : 7) * 86400;
+            w.durationSec = 7 * 86400;
+          } else if (rs == "monthly") {
+            struct tm m = t;
+            m.tm_mday = 1;
+            int64_t start = (int64_t)timegm(&m);
+            m.tm_mon += 1;
+            w.resetAt = (int64_t)timegm(&m);
+            w.durationSec = w.resetAt - start;
+          }
+          s.windows.push_back(w);
+          s.notes.push_back("Spending cap " + fmtMoney(lim) + ", " + fmtMoney(std::max(0.0, lim - used)) + " left");
+        }
+      }
+      double daily = 0, weekly = 0, monthly = 0;
+      if (finiteNum(k["usage_daily"], daily)) {
+        if (!finiteNum(k["usage_weekly"], weekly)) weekly = 0;
+        if (!finiteNum(k["usage_monthly"], monthly)) monthly = 0;
+        s.notes.push_back("Key spend: today " + fmtMoney(daily) + " · week " + fmtMoney(weekly) + " · month " +
+                          fmtMoney(monthly));
+      }
+      std::string label = k["label"].str();
+      if (!label.empty() && label.rfind("sk-", 0) != 0) s.email = label;
+    }
   }
   json::V c = credits["data"];
   if (c.isObj()) {
-    double bal = c["total_credits"].num() - c["total_usage"].num();
-    s.barText = fmtMoney(bal);
-    s.notes.insert(s.notes.begin(), "Balance: " + fmtMoney(bal) + " (of " + fmtMoney(c["total_credits"].num()) +
-                                        " purchased)");
+    double total = 0, usage = 0;
+    if (finiteNum(c["total_credits"], total) && finiteNum(c["total_usage"], usage)) {
+      double bal = std::max(0.0, total - usage);
+      s.barText = fmtMoney(bal);
+      s.notes.insert(s.notes.begin(), "Balance: " + fmtMoney(bal) + " (of " + fmtMoney(total) + " purchased)");
+    } else {
+      s.notes.push_back("Balance unavailable (unexpected response).");
+    }
   }
 }
 
-static bool numField(json::V v, double& out) {
-  if (!(v.isNum() || v.isStr())) return false;
-  out = v.num(-1);
-  return out >= 0;
-}
+static bool numField(json::V v, double& out) { return finiteNum(v, out) && out >= 0; }
 
 static double centsRatio(json::V blk) {
   double u = -1, l = -1;
@@ -1022,24 +1083,32 @@ static void parseCursor(Snapshot& s, const json::V& r) {
     s.notes.push_back("On-demand: " + fmtMoney(odUsed / 100.0) + " used");
 }
 
+static constexpr int64_t kMaxUnixSeconds = 64092211200LL;
+
 static bool museWebQuota(Snapshot& s, const json::V& q, int64_t now) {
   if (!q.isObj()) return false;
   std::string tier = q["tier"].str();
   if (!s.plan.empty() && !tier.empty() && tier != s.plan) return false;
-  double weeklyUsed = q["weekly_weighted_used"].num(-1);
-  double weeklyLimit = q["weekly_weighted_limit"].num(-1);
+  double weeklyUsed = 0, weeklyLimit = 0;
+  if (!finiteNum(q["weekly_weighted_used"], weeklyUsed) || !finiteNum(q["weekly_weighted_limit"], weeklyLimit) ||
+      weeklyUsed < 0 || weeklyLimit <= 0)
+    return false;
   int64_t weeklyReset = timeValue(q["weekly_resets_at"]);
   // A weekly block without a future reset is stale; show nothing rather than an old reading.
-  if (weeklyUsed < 0 || weeklyLimit <= 0 || weeklyReset <= now) return false;
-  double windowUsed = q["window_weighted_used"].num(0);
-  double windowLimit = q["window_weighted_limit"].num(-1);
-  double windowMins = q["window_duration_secs"].num(-1) / 60;
-  if (windowLimit <= 0 || windowMins < 1) return false;
-  int64_t windowReset = timeValue(q["window_resets_at"]);
+  if (weeklyReset <= now || weeklyReset > kMaxUnixSeconds) return false;
+  double windowUsed = 0, windowLimit = 0, windowSecs = 0;
+  json::V wu = q["window_weighted_used"];
+  if ((wu.isNum() || wu.isStr()) && !finiteNum(wu, windowUsed)) return false;
+  if (!finiteNum(q["window_weighted_limit"], windowLimit) || windowLimit <= 0) return false;
+  if (!finiteNum(q["window_duration_secs"], windowSecs) || windowSecs < 60) return false;
   double windowPct = std::clamp(windowUsed / windowLimit * 100, 0.0, 100.0);
+  json::V wr = q["window_resets_at"];
+  bool hasWindowReset = wr.isNum() || wr.isStr();
+  int64_t windowReset = hasWindowReset ? timeValue(wr) : 0;
+  if (hasWindowReset && (windowReset <= 0 || windowReset > kMaxUnixSeconds)) return false;
+  if (!hasWindowReset && windowPct > 0) return false;
   // An idle 5-hour window has no reset time; one whose reset has passed carries no usage.
   if (windowReset <= now) {
-    if (q["window_resets_at"].isNum() && windowPct > 0) return false;
     windowReset = 0;
     windowPct = 0;
   }
@@ -1047,7 +1116,7 @@ static bool museWebQuota(Snapshot& s, const json::V& q, int64_t now) {
   w.label = "5h";
   w.usedPct = windowPct;
   w.resetAt = windowReset;
-  w.durationSec = (int64_t)(windowMins * 60);
+  w.durationSec = (int64_t)windowSecs;
   s.windows.push_back(w);
   Window wk;
   wk.label = "Weekly";
@@ -1105,9 +1174,8 @@ static void parseAntigravity(Snapshot& s, const Response& reply, const Response*
     if (name == "Claude and GPT models") name = "Claude / GPT";
     const auto groupStart = s.windows.size();
     for (auto bucket : group["buckets"]) {
-      auto fraction = bucket["remaining_fraction"];
-      if (!fraction.isNum()) continue;
-      double remaining = fraction.num();
+      double remaining = 0;
+      if (!finiteNum(bucket["remaining_fraction"], remaining)) continue;
       if (!(remaining >= 0 && remaining <= 1)) continue;
       auto window = bucket["window"].str();
       std::string label = bucket["name"].str();
@@ -1134,8 +1202,8 @@ static void parseAntigravity(Snapshot& s, const Response& reply, const Response*
     auto croot = cdoc.root();
     if (croot["status"].str() == "SUCCESS" && croot["command"]["name"].str() == "credits") {
       json::V rem = croot["command"]["data"]["remaining_credits"];
-      double v = (rem.isNum() || rem.isStr()) ? rem.num(-1) : -1;
-      if (v >= 0) {
+      double v = -1;
+      if (finiteNum(rem, v) && v >= 0) {
         char b[64];
         snprintf(b, sizeof b, "AI credits: %.0f", v);
         s.notes.push_back(b);
