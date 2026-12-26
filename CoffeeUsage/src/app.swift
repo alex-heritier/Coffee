@@ -130,6 +130,24 @@ struct UReply {
   var status = 0  // 0 = transport failure
   var body = Data()
   var err = ""
+  var retryAfterSec: Int64 = 0  // server-mandated wait on 429/503, 0 = none
+}
+
+// Retry-After on 429/503 replies, as seconds (delay-seconds or HTTP-date);
+// 0 when absent or unparsable.
+func retryAfterSec(_ resp: HTTPURLResponse?) -> Int64 {
+  guard let resp, resp.statusCode == 429 || resp.statusCode == 503,
+    let v = resp.value(forHTTPHeaderField: "Retry-After")?
+      .trimmingCharacters(in: .whitespacesAndNewlines),
+    !v.isEmpty
+  else { return 0 }
+  if let secs = Int64(v) { return max(0, secs) }
+  let f = DateFormatter()
+  f.locale = Locale(identifier: "en_US_POSIX")
+  f.timeZone = TimeZone(secondsFromGMT: 0)
+  f.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+  guard let date = f.date(from: v) else { return 0 }
+  return max(0, Int64(date.timeIntervalSinceNow))
 }
 
 // One shared URLSession; performs a plan's requests concurrently and reports
@@ -183,7 +201,8 @@ final class Transport {
       session.dataTask(with: urlReq) { data, resp, err in
         let reply = UReply(
           status: (resp as? HTTPURLResponse)?.statusCode ?? 0, body: data ?? Data(),
-          err: (err as NSError?)?.localizedDescription ?? "")
+          err: (err as NSError?)?.localizedDescription ?? "",
+          retryAfterSec: retryAfterSec(resp as? HTTPURLResponse))
         lock.lock()
         out[i] = reply
         lock.unlock()
@@ -839,11 +858,62 @@ class UBView: NSView {
 
 // ------------------------------------------------------------------ app
 
+// Per-provider rate limiter, the single gate for starting a fetch.
+// Automatic refreshes run at most once a minute per provider measured from
+// the last attempt (success or failure) and respect the failure backoff;
+// manual refresh ignores both (10 s minimum instead) so fixing a login
+// by hand takes effect at once, but it never overrides a server
+// Retry-After.
+struct Limiter {
+  static let autoMinInterval: Int64 = 60
+  static let forcedMinInterval: Int64 = 10
+  static let maxDelay: Int64 = 2 * 3600
+
+  var lastAttempt: Int64 = 0
+  var blockedUntil: Int64 = 0
+  var serverBlockedUntil: Int64 = 0
+  var failStep = 0
+
+  func allows(force: Bool, now: Int64) -> Bool {
+    if now < serverBlockedUntil { return false }
+    if !force && now < blockedUntil { return false }
+    let minInterval = force ? Self.forcedMinInterval : Self.autoMinInterval
+    return lastAttempt == 0 || now - lastAttempt >= minInterval
+  }
+
+  mutating func recordAttempt(now: Int64) { lastAttempt = now }
+
+  mutating func recordSuccess() {
+    failStep = 0
+    blockedUntil = 0
+    serverBlockedUntil = 0
+  }
+
+  // Server failures back off 15 min doubling to 2 h for automatic
+  // refreshes. A local credential problem (no request was rejected)
+  // retries in 10 min, cheap to recheck. A Retry-After from the server
+  // blocks every refresh until it expires (capped at 2 h).
+  mutating func recordFailure(now: Int64, retryAfterSec: Int64, localOnly: Bool) {
+    failStep = min(failStep + 1, 4)
+    let delay: Int64 = localOnly ? 10 * 60 : (Int64(15 * 60) << (failStep - 1))
+    blockedUntil = now + delay
+    if retryAfterSec > 0 {
+      serverBlockedUntil = max(serverBlockedUntil, now + min(retryAfterSec, Self.maxDelay))
+    }
+  }
+
+  mutating func reset() {
+    lastAttempt = 0
+    blockedUntil = 0
+    serverBlockedUntil = 0
+    failStep = 0
+  }
+}
+
 class AppDelegate: NSObject, NSApplicationDelegate {
   var snaps: [Snap] = []
   var inflight: [Bool] = []
-  var backoffUntil: [Int64] = []
-  var backoffStep: [Int] = []
+  var limiters: [Limiter] = []
   var selected = kOverview
   var barPid = 1  // Claude
 
@@ -858,8 +928,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     let n = Int(ub_provider_count())
     snaps = Array(repeating: .empty, count: n)
     inflight = Array(repeating: false, count: n)
-    backoffUntil = Array(repeating: 0, count: n)
-    backoffStep = Array(repeating: 0, count: n)
+    limiters = Array(repeating: Limiter(), count: n)
     let d = UserDefaults.standard
     d.register(defaults: ["tab": 1, "barProvider": 1])
     selected = min(max(d.integer(forKey: "tab"), kOverview), n - 1)
@@ -977,7 +1046,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
   func fetch(_ p: Int, interactive: Bool, force: Bool) {
     if inflight[p] { return }
     let now = ub_now_sec()
-    if !force && now < backoffUntil[p] { return }
+    if !limiters[p].allows(force: force, now: now) { return }
+    limiters[p].recordAttempt(now: now)
     inflight[p] = true
     if panel.isVisible { view.needsDisplay = true }
     guard let box = PlanBox(pid: p, interactive: interactive) else {
@@ -993,14 +1063,23 @@ class AppDelegate: NSObject, NSApplicationDelegate {
       var snap = readSnap(snapPtr)
       snap.updatedAt = now2
       if snap.ok { ub_learn_sample(Int32(p), snapPtr) }
-      let status = replies.first?.status ?? 200
+      // Rate limiting keys off the primary reply plus any 429/503 (a
+      // secondary endpoint being limited means the provider is too).
+      let primaryStatus = replies.first?.status ?? 200
+      let rateLimited = replies.contains { $0.status == 429 || $0.status == 503 }
+      let retryAfter = replies.reduce(Int64(0)) { max($0, $1.retryAfterSec) }
       DispatchQueue.main.async { [weak self] in
-        self?.apply(snap, pid: p, status: status, authProblem: box.authProblem)
+        self?.apply(
+          snap, pid: p, primaryStatus: primaryStatus, rateLimited: rateLimited,
+          retryAfterSec: retryAfter, authProblem: box.authProblem)
       }
     }
   }
 
-  func apply(_ s: Snap, pid p: Int, status: Int, authProblem: Bool) {
+  func apply(
+    _ s: Snap, pid p: Int, primaryStatus: Int, rateLimited: Bool, retryAfterSec: Int64,
+    authProblem: Bool
+  ) {
     inflight[p] = false
     if s.ok || !snaps[p].hasData {
       snaps[p] = s
@@ -1010,15 +1089,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
       snaps[p].error = s.error
       if !s.email.isEmpty { snaps[p].email = s.email }
     }
-    // Back off on rate limits and rejected credentials to avoid pointless radio wakeups.
-    let now = ub_now_sec()
-    if status == 429 || status == 401 || status == 403 || authProblem {
-      backoffStep[p] = min(backoffStep[p] + 1, 4)
-      backoffUntil[p] = now + (Int64(15 * 60) << (backoffStep[p] - 1))
-      if authProblem && status == 200 { backoffUntil[p] = now + 10 * 60 }  // local-only check, cheap
+    if rateLimited || primaryStatus == 401 || primaryStatus == 403 || authProblem {
+      limiters[p].recordFailure(
+        now: ub_now_sec(), retryAfterSec: retryAfterSec,
+        localOnly: authProblem && primaryStatus == 200 && !rateLimited)
     } else if s.ok {
-      backoffStep[p] = 0
-      backoffUntil[p] = 0
+      limiters[p].recordSuccess()
     }
     if p == barPid { updateBar() }
     if panel.isVisible { relayout() }
@@ -1134,7 +1210,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     let key = f.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
     _ = ub_set_api_key(Int32(p), key)
     snaps[p] = .empty
-    backoffUntil[p] = 0
+    limiters[p].reset()
     fetch(p, interactive: false, force: true)
   }
 

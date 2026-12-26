@@ -55,7 +55,8 @@ After that, rebuilds keep the same identity and macOS stops asking.
 
 - In the background, only the provider shown in the menu bar is refreshed. `NSBackgroundActivityScheduler` runs it every 5 min, or every 15 min in Low Power Mode, and macOS batches it with other wakeups.
 - Opening the popover refreshes any provider whose data is more than 60 s old. ⌘R forces a refresh of everything.
-- After a 401/403/429 response, that provider backs off (15 min → 2 h). After waking from sleep, the app refreshes once if its data is stale.
+- Automatic refreshes run at most once a minute per provider, counted from the last attempt, successful or not. Manual refresh ignores that minute but is limited to once per 10 s per provider.
+- After a 401/403 response, a 429/503 from any of the provider's endpoints, or a local credential problem, automatic refreshes back off (15 min → 2 h; 10 min for local credential problems), and a server `Retry-After` blocks every refresh until it expires (up to 2 h). Manual refresh bypasses the backoff (subject to the 10 s limit and any `Retry-After`), so fixing a login by hand takes effect at once; entering a new API key clears the limiter. After waking from sleep, the app refreshes once if its data is stale.
 
 ## Notes
 
