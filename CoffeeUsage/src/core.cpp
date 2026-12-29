@@ -31,7 +31,7 @@ static const ProviderInfo kInfo[kProviderCount] = {
     {"claude", "Claude", "asterisk", 0xCC7D5E, false, nullptr},
     {"deepseek", "DeepSeek", "fish", 0x4D6BFE, true, "platform.deepseek.com/api_keys"},
     {"cursor", "Cursor", "cursorarrow.rays", 0x8E8E8E, false, nullptr},
-    {"muse", "Muse Code", "infinity", 0x0866FF, false, nullptr},
+    {"moonshot", "Moonshot AI / Kimi AI", "moon.stars", 0x007CFF, true, "platform.kimi.ai/console/api-keys"},
     {"openrouter", "OpenRouter", "arrow.triangle.branch", 0x6467F2, true, "openrouter.ai/settings/keys"},
     {"antigravity", "Antigravity", "sparkles", 0x4285F4, false, nullptr},
 };
@@ -212,8 +212,7 @@ static std::string keychainRead(const char* service, const char* account, bool a
 // ---------------------------------------------------------------- browser cookies
 
 // Chrome-family cookies for a host, decrypted with the "Chrome Safe Storage"
-// Keychain item. Muse's quota API only accepts the dev.meta.ai browser session;
-// the CLI login response omits quotas while the 5-hour window is idle.
+// Keychain item. Cursor's browser-session fallback uses these.
 
 static std::mutex gChromeKeyMu;
 static std::string gChromeKey;
@@ -388,8 +387,6 @@ struct ClaudeCred {
 static std::mutex gCredMu;
 static ClaudeCred gClaude;
 static int64_t gClaudeKeychainDeniedUntil = 0;
-static std::string gMuseToken;
-static int64_t gMuseKeychainDeniedUntil = 0;
 static int64_t gCursorKeychainDeniedUntil = 0;
 
 static bool parseClaudeCred(const std::string& raw, ClaudeCred& c) {
@@ -548,8 +545,20 @@ static Plan planKey(PID pid, bool interactive) {
     return p;
   }
   if (key.empty()) {
-    const char* env = getenv(pid == PID::DeepSeek ? "DEEPSEEK_API_KEY" : "OPENROUTER_API_KEY");
-    if (env) key = env;
+    switch (pid) {
+      case PID::DeepSeek:
+        if (const char* e = getenv("DEEPSEEK_API_KEY")) key = e;
+        break;
+      case PID::OpenRouter:
+        if (const char* e = getenv("OPENROUTER_API_KEY")) key = e;
+        break;
+      case PID::Moonshot:
+        for (const char* name : {"KIMI_API_KEY", "MOONSHOT_API_KEY"}) {
+          if (const char* e = getenv(name)) { key = e; break; }
+        }
+        break;
+      default: break;
+    }
   }
   if (key.empty()) {
     p.error = std::string("No API key. Click “Set API Key…” below (") + info(pid).keyHelp + ").";
@@ -563,11 +572,18 @@ static Plan planKey(PID pid, bool interactive) {
     r.headers.push_back({"Accept", "application/json"});
     return r;
   };
-  if (pid == PID::DeepSeek) {
-    p.reqs.push_back(mk("https://api.deepseek.com/user/balance"));
-  } else {
-    p.reqs.push_back(mk("https://openrouter.ai/api/v1/key"));
-    p.reqs.push_back(mk("https://openrouter.ai/api/v1/credits"));
+  switch (pid) {
+    case PID::DeepSeek:
+      p.reqs.push_back(mk("https://api.deepseek.com/user/balance"));
+      break;
+    case PID::OpenRouter:
+      p.reqs.push_back(mk("https://openrouter.ai/api/v1/key"));
+      p.reqs.push_back(mk("https://openrouter.ai/api/v1/credits"));
+      break;
+    case PID::Moonshot:
+      p.reqs.push_back(mk("https://api.moonshot.ai/v1/users/me/balance"));
+      break;
+    default: break;
   }
   return p;
 }
@@ -686,130 +702,15 @@ static Plan planCursor(bool interactive) {
   return p;
 }
 
-static Plan planMuse(bool interactive) {
-  Plan p;
-  const char* envPath = getenv("MUSE_AUTH_PATH");
-  std::string raw, path = envPath ? envPath : home() + "/.config/muse/auth.json";
-  bool loggedIn = false;
-  std::string inlineTok;
-  if (readFile(path, raw)) {
-    json::Doc d(raw);
-    auto m = d.root()["providers"]["meta"];
-    loggedIn = m.isObj();
-    p.seed.email = m["user_email"].str();
-    inlineTok = m["access_token"].str();
-  }
-  {
-    std::lock_guard<std::mutex> l(gCredMu);
-    std::string tok = inlineTok.empty() ? gMuseToken : inlineTok;
-    int64_t now = nowSec();
-    if (tok.empty() && (interactive || now >= gMuseKeychainDeniedUntil)) {
-      OSStatus st = 0;
-      std::string kc = keychainRead("ai.meta.dev.credentials", "meta", interactive, &st);
-      if (!kc.empty()) {
-        json::Doc k(kc);
-        tok = k.root()["access_token"].str();
-        if (tok.empty() && kc.rfind("dca:", 0) == 0) tok = kc;  // raw token form
-        gMuseToken = tok;
-      } else if (st != errSecItemNotFound) {
-        if (interactive && (st == errSecUserCanceled || st == errSecAuthFailed)) {
-          gMuseKeychainDeniedUntil = now + 6 * 3600;
-        }
-        p.error = "Keychain access needed — open the menu and click Refresh, then choose “Always Allow”.";
-        p.authProblem = true;
-        return p;
-      }
-    }
-    if (tok.rfind("dca:", 0) != 0) {
-      p.error = loggedIn ? "Muse needs a device-code login. Run `muse login` again." : "Not signed in. Run `muse login`.";
-      p.authProblem = true;
-      return p;
-    }
-    Request r;
-    r.method = "POST";
-    r.url = "https://api.meta.ai/muse-code/key";
-    r.body = "{}";
-    auth(r, tok);
-    r.headers.push_back({"x-api-version", "1.0.0"});
-    r.headers.push_back({"Content-Type", "application/json"});
-    r.headers.push_back({"Accept", "application/json"});
-    p.reqs.push_back(std::move(r));
-  }
-
-  // The CLI login omits quotas while the 5h window is idle; the dev.meta.ai
-  // browser session has the same subscription's 5h and weekly blocks.
-  bool needsUI = false;
-  std::string cookies = browserCookieHeader("dev.meta.ai", interactive, &needsUI);
-  bool billingNeedsUI = false;
-  std::string billingCookies = browserCookieHeader("billing.dev.meta.ai", interactive, &billingNeedsUI);
-  if (needsUI || billingNeedsUI) {
-    p.seed.warning = "Allow Chrome cookie access in Keychain to show the weekly block.";
-  }
-  if (!cookies.empty()) {
-    Request teams;
-    teams.url = "https://dev.meta.ai/api/portal/teams";
-    teams.headers.push_back({"Cookie", cookies});
-    teams.headers.push_back({"Accept", "application/json"});
-    p.reqs.push_back(teams);
-    p.nextRequests = [cookies, billingCookies](const std::vector<Response>& rs) {
-      std::vector<Request> out;
-      if (rs.size() < 2 || rs[1].status != 200) return out;
-      bool subsActive = false;
-      if (rs[0].status == 200) {
-        json::Doc k(rs[0].body);
-        subsActive = k.root()["is_subs_active"].boolean();
-      }
-      json::Doc d(rs[1].body);
-      int n = 0;
-      for (auto team : d.root()["teams"]) {
-        if (n++ >= 10) break;
-        std::string id = team["team_id"].str();
-        double teamID = 0;
-        if (id.empty() && finiteNum(team["team_id"], teamID) && teamID >= 0) {
-          char b[32];
-          snprintf(b, sizeof b, "%.0f", teamID);
-          id = b;
-        }
-        if (id.empty()) continue;
-        Request q;
-        q.url = "https://dev.meta.ai/api/portal/teams/" + id + "/subscription-quota";
-        q.headers.push_back({"Cookie", cookies});
-        q.headers.push_back({"Accept", "application/json"});
-        out.push_back(std::move(q));
-        // Pay-as-you-go accounts have no quota; the billing page's
-        // server-rendered HTML carries the outstanding balance instead.
-        if (!subsActive && !billingCookies.empty()) {
-          Request b;
-          b.url = "https://billing.dev.meta.ai/payment_settings/?team_id=" + id +
-                  "&parent_origin=https%3A%2F%2Fdev.meta.ai";
-          b.headers.push_back({"Cookie", billingCookies});
-          b.headers.push_back({"Accept", "text/html,application/xhtml+xml,*/*;q=0.8"});
-          b.headers.push_back({"User-Agent",
-                               "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
-                               "(KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"});
-          // Meta's edge rejects the billing page without navigation fetch metadata.
-          b.headers.push_back({"Sec-Fetch-Dest", "document"});
-          b.headers.push_back({"Sec-Fetch-Mode", "navigate"});
-          b.headers.push_back({"Sec-Fetch-Site", "none"});
-          b.headers.push_back({"Sec-Fetch-User", "?1"});
-          out.push_back(std::move(b));
-        }
-      }
-      return out;
-    };
-  }
-  return p;
-}
-
 Plan buildPlan(PID pid, bool interactive) {
   Plan p;
   switch (pid) {
     case PID::Claude: p = planClaude(interactive); break;
     case PID::Codex: p = planCodex(); break;
     case PID::DeepSeek:
+    case PID::Moonshot:
     case PID::OpenRouter: p = planKey(pid, interactive); break;
     case PID::Cursor: p = planCursor(interactive); break;
-    case PID::Muse: p = planMuse(interactive); break;
     case PID::Antigravity: break;  // usage comes from the local agy CLI
     default: p.error = "Unknown provider";
   }
@@ -839,7 +740,6 @@ static std::string httpError(const Response& r, PID pid) {
       case PID::Claude: return "Claude rejected the login (HTTP " + std::to_string(r.status) + "). Run `claude` to refresh it.";
       case PID::Codex: return "Codex rejected the login. Run `codex` to refresh it.";
       case PID::Cursor: return "Cursor rejected the login. Open Cursor and sign in again.";
-      case PID::Muse: return "Muse rejected the login. Run `muse login` again.";
       default: return "API key rejected (HTTP " + std::to_string(r.status) + ").";
     }
   }
@@ -1116,127 +1016,30 @@ static void parseCursor(Snapshot& s, const json::V& r) {
     s.notes.push_back("On-demand: " + fmtMoney(odUsed / 100.0) + " used");
 }
 
-static constexpr int64_t kMaxUnixSeconds = 64092211200LL;
-
-static bool museWebQuota(Snapshot& s, const json::V& q, int64_t now) {
-  if (!q.isObj()) return false;
-  std::string tier = q["tier"].str();
-  if (!s.plan.empty() && !tier.empty() && tier != s.plan) return false;
-  double weeklyUsed = 0, weeklyLimit = 0;
-  if (!finiteNum(q["weekly_weighted_used"], weeklyUsed) || !finiteNum(q["weekly_weighted_limit"], weeklyLimit) ||
-      weeklyUsed < 0 || weeklyLimit <= 0)
-    return false;
-  int64_t weeklyReset = timeValue(q["weekly_resets_at"]);
-  // A weekly block without a future reset is stale; show nothing rather than an old reading.
-  if (weeklyReset <= now || weeklyReset > kMaxUnixSeconds) return false;
-  double windowUsed = 0, windowLimit = 0, windowSecs = 0;
-  json::V wu = q["window_weighted_used"];
-  if ((wu.isNum() || wu.isStr()) && !finiteNum(wu, windowUsed)) return false;
-  if (!finiteNum(q["window_weighted_limit"], windowLimit) || windowLimit <= 0) return false;
-  if (!finiteNum(q["window_duration_secs"], windowSecs) || windowSecs < 60) return false;
-  double windowPct = std::clamp(windowUsed / windowLimit * 100, 0.0, 100.0);
-  json::V wr = q["window_resets_at"];
-  bool hasWindowReset = wr.isNum() || wr.isStr();
-  int64_t windowReset = hasWindowReset ? timeValue(wr) : 0;
-  if (hasWindowReset && (windowReset <= 0 || windowReset > kMaxUnixSeconds)) return false;
-  if (!hasWindowReset && windowPct > 0) return false;
-  // An idle 5-hour window has no reset time; one whose reset has passed carries no usage.
-  if (windowReset <= now) {
-    windowReset = 0;
-    windowPct = 0;
-  }
-  Window w;
-  w.label = "5h";
-  w.usedPct = windowPct;
-  w.resetAt = windowReset;
-  w.durationSec = (int64_t)windowSecs;
-  s.windows.push_back(w);
-  Window wk;
-  wk.label = "Weekly";
-  wk.usedPct = std::clamp(weeklyUsed / weeklyLimit * 100, 0.0, 100.0);
-  wk.resetAt = weeklyReset;
-  wk.durationSec = 7 * 86400;
-  s.windows.push_back(wk);
-  return true;
-}
-
-static bool museBillingBalance(const std::string& html, double* dollars) {
-  const std::string key = "\"account_balance\":";
-  size_t pos = html.find(key);
-  if (pos == std::string::npos) return false;
-  size_t start = pos + key.size();
-  while (start < html.size() && isspace((unsigned char)html[start])) ++start;
-  if (start >= html.size() || html[start] != '{') return false;
-  int depth = 0;
-  bool inStr = false, esc = false;
-  size_t end = std::string::npos;
-  for (size_t i = start; i < html.size(); ++i) {
-    char c = html[i];
-    if (inStr) {
-      if (esc) esc = false;
-      else if (c == '\\') esc = true;
-      else if (c == '"') inStr = false;
-    } else if (c == '"') {
-      inStr = true;
-    } else if (c == '{') {
-      ++depth;
-    } else if (c == '}' && --depth == 0) {
-      end = i;
-      break;
-    }
-  }
-  if (end == std::string::npos) return false;
-  json::Doc d(std::string_view(html).substr(start, end - start + 1));
-  if (!d.ok()) return false;
-  double cents = 0;
-  if (!finiteNum(d.root()["amount_with_offset"], cents) || cents < 0) return false;
-  *dollars = cents / 100.0;
-  return true;
-}
-
-static void parseMuse(Snapshot& s, const json::V& r, const std::vector<Response>& rs, int64_t now) {
-  if (r["require_payment"].boolean()) { s.ok = false; s.error = "Muse needs a payment method — finish billing at dev.meta.ai"; return; }
-  std::string tier = r["subs_tier_name"].str();
-  if (!tier.empty()) s.plan = tier;
-  if (!r["is_subs_active"].boolean()) {
-    s.notes.push_back("No active Muse Code subscription (pay-as-you-go).");
-    bool hasBalance = false;
-    for (size_t i = 2; i < rs.size(); ++i) {
-      if (rs[i].status != 200) continue;
-      double bal = 0;
-      if (!museBillingBalance(rs[i].body, &bal)) continue;
-      s.barText = fmtMoney(bal);
-      s.notes.insert(s.notes.begin(), "Outstanding balance: " + fmtMoney(bal));
-      hasBalance = true;
-      break;
-    }
-    if (!hasBalance) {
-      s.notes.push_back("Open dev.meta.ai/billing in Chrome to show your balance.");
-    }
+static void parseMoonshot(Snapshot& s, const json::V& r) {
+  if (!r["status"].boolean(true)) {
+    s.ok = false;
+    s.error = "Moonshot rejected the request (" + r["scode"].str() + ").";
     return;
   }
-  json::V u = r["subs_usage"];
-  if (u.isObj()) {
-    json::V win = u["window"], wk = u["weekly"];
-    double mins = 300;
-    if (!finiteNum(win["window_duration_mins"], mins) || mins <= 0) mins = 300;
-    addWindow(s, "5h", win, "used_percent", "resets_at", (int64_t)mins * 60, true);
-    addWindow(s, "Weekly", wk, "used_percent", "resets_at", 7 * 86400, true);
+  json::V d = r["data"];
+  double avail = 0, voucher = 0, cash = 0;
+  if (!d.isObj() || !finiteNum(d["available_balance"], avail) || avail < 0) {
+    s.ok = false;
+    s.error = "Unexpected balance response";
     return;
   }
-  for (size_t i = 2; i < rs.size(); ++i) {
-    if (rs[i].status != 200) continue;
-    json::Doc d(rs[i].body);
-    if (museWebQuota(s, d.root()["subscription_quota"], now)) return;
+  s.barText = fmtMoney(avail);
+  bool hasVoucher = finiteNum(d["voucher_balance"], voucher) && voucher >= 0;
+  bool hasCash = finiteNum(d["cash_balance"], cash);
+  std::string line = "Balance: " + fmtMoney(avail);
+  if (hasVoucher || hasCash) {
+    line += " (Voucher " + (hasVoucher ? fmtMoney(voucher) : "—") + " · Cash " +
+            (hasCash ? fmtMoney(cash) : "—") + ")";
   }
-  Window w;
-  w.label = "5h";
-  w.usedPct = 0;
-  w.durationSec = 5 * 3600;
-  s.windows.push_back(w);
-  if (s.warning.empty()) {
-    s.warning = "5h window idle. Weekly quota unavailable. Check your dev.meta.ai session in Chrome.";
-  }
+  s.notes.push_back(line);
+  if (avail <= 0) s.notes.push_back("Add credits at platform.kimi.ai");
+  else if (hasCash && cash < 0) s.notes.push_back("Negative cash balance is covered by vouchers.");
 }
 
 static void parseAntigravity(Snapshot& s, const Response& reply, const Response* creditsReply) {
@@ -1334,7 +1137,7 @@ Snapshot parse(const Plan& plan, const std::vector<Response>& rs, int64_t now) {
       break;
     }
     case PID::DeepSeek: parseDeepSeek(s, d0.root()); break;
-    case PID::Muse: parseMuse(s, d0.root(), rs, now); break;
+    case PID::Moonshot: parseMoonshot(s, d0.root()); break;
     case PID::OpenRouter: {
       json::Doc d1(rs.size() > 1 ? std::string_view(rs[1].body) : std::string_view());
       parseOpenRouter(s, d0.root(), second(d1));

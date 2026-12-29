@@ -12,8 +12,8 @@ same way CodexBar uses them. Loaded at runtime from the app bundle's
 | `deepseek.svg` | DeepSeek whale | [Simple Icons](https://simpleicons.org/icons/deepseek.svg) (`deepseek.svg`) | CC0 |
 | `antigravity.svg` | Antigravity one-color mark | [Google Antigravity press assets](https://antigravity.google/press) | Google press asset |
 | `cursor.svg` | Cursor mark | [Simple Icons](https://simpleicons.org/icons/cursor.svg) (`cursor.svg`) | CC0 |
-| `muse.svg` | Meta loop | [CodexBar](https://github.com/steipete/CodexBar) `Brand-ProviderIcon-muse.svg` | MIT © 2026 Peter Steinberger |
+| `moonshotai.svg` | Moonshot AI waves | [Simple Icons](https://simpleicons.org/icons/moonshotai.svg) (`moonshotai.svg`) | CC0 |
 | `openrouter.svg` | OpenRouter mark | [Simple Icons](https://simpleicons.org/icons/openrouter.svg) (`openrouter.svg`) | CC0 |
 
 Trademarks belong to their respective owners (OpenAI, Anthropic, DeepSeek,
-Google, Anysphere, Meta, OpenRouter).
+Google, Anysphere, Moonshot AI, OpenRouter).

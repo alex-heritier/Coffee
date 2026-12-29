@@ -1,0 +1,3 @@
+Derived from CoffeePlayer/Assets/CoffeePlayer.png. The play badge was redrawn with
+AppKit paths as a white circle holding an espresso-brown open book; everything else
+is the original artwork.

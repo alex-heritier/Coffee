@@ -356,7 +356,7 @@ func drawSymbol(_ name: String, _ pt: CGFloat, _ color: NSColor, _ center: NSPoi
 // Real provider marks from Assets/*.svg (see Assets/README.md). Tab buttons
 // use template copies tinted via contentTintColor; CoreGraphics rows use
 // color-baked copies since direct drawing takes no tint.
-let brandAssetNames = ["codex", "claude", "deepseek", "cursor", "muse", "openrouter", "antigravity"]
+let brandAssetNames = ["codex", "claude", "deepseek", "cursor", "moonshotai", "openrouter", "antigravity"]
 var brandRawCache: [Int: NSImage] = [:]
 var brandTemplateCache: [Int: NSImage] = [:]
 var brandRowCache: [Int: (normal: NSImage, white: NSImage)] = [:]
@@ -398,14 +398,14 @@ func tintedCopy(_ src: NSImage, _ color: NSColor) -> NSImage {
   return c
 }
 
-// Row icons keep today's per-provider colors (claude coral and muse blue stay
-// brand-authentic); hover flips everything to white like a native menu row.
+// Row icons keep today's per-provider colors (claude coral stays brand-authentic);
+// hover flips everything to white like a native menu row.
 func rowBrandIcon(_ p: Int, highlighted: Bool) -> NSImage? {
   if let c = brandRowCache[p] { return highlighted ? c.white : c.normal }
   guard let raw = brandRaw(p) else { return nil }
   let normal: NSImage
-  if p == 1 || p == 4 {
-    normal = raw  // claude, muse: genuine brand colors
+  if p == 1 {
+    normal = raw  // claude: genuine brand color
   } else {
     normal = tintedCopy(raw, rgb(provRGB(p)))
   }
@@ -1274,9 +1274,13 @@ struct CoffeeUsageMain {
         let interactive = args.count > 2 && args[2] == "--interactive"
         exit(dumpAll(interactive: interactive))
       }
-      if args[1] == "--import-env-keys" {  // copy DEEPSEEK_API_KEY / OPENROUTER_API_KEY into Keychain
+      if args[1] == "--import-env-keys" {  // copy provider API keys from shell into Keychain
         if let ds = getenv("DEEPSEEK_API_KEY"), String(cString: ds).isEmpty == false {
           print("DeepSeek: \(ub_set_api_key(2, ds) != 0 ? "saved" : "failed")")
+        }
+        let kimi = getenv("KIMI_API_KEY") ?? getenv("MOONSHOT_API_KEY")
+        if let kimi, String(cString: kimi).isEmpty == false {
+          print("Moonshot AI / Kimi AI: \(ub_set_api_key(4, kimi) != 0 ? "saved" : "failed")")
         }
         if let orr = getenv("OPENROUTER_API_KEY"), String(cString: orr).isEmpty == false {
           print("OpenRouter: \(ub_set_api_key(5, orr) != 0 ? "saved" : "failed")")
@@ -1302,8 +1306,9 @@ struct CoffeeUsageMain {
           Win(label: "Session", usedPct: 100, resetAt: now + 7200, durationSec: 18000),
           Win(label: "Weekly", usedPct: 0, resetAt: 0, durationSec: 604800),
         ]
-        a.snaps[4] = .empty
-        a.inflight[4] = true
+        a.snaps[4].windows = []
+        a.snaps[4].barText = "$19.46"
+        a.snaps[4].notes = ["Balance: $19.46 (Voucher $0.00 · Cash $19.46)"]
         a.snaps[3].ok = false
         a.snaps[2] = Snap(error: "Add an API key to see your available balance.", updatedAt: now - 120)
         a.snaps[3].error = "Could not refresh usage. Showing the last available data."
